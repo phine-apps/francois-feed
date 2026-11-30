@@ -14,9 +14,9 @@ import time
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, TypeVar
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from dotenv import load_dotenv
@@ -45,6 +45,53 @@ _REQUEST_TIMEOUT = 30
 # GEMINI_MODEL:        legacy single-model override; used as fallback for both above.
 _DEFAULT_SEARCH_MODEL = "gemini-3.5-flash-lite"
 _DEFAULT_GEN_MODEL = "gemini-3.8-flash"
+
+# Gist filenames and deduplication history defaults
+_RSS_FILENAME = "my_rss.xml"
+_HISTORY_FILENAME = "history.json"
+_HISTORY_VERSION = 1
+_HISTORY_ITEM_TTL_DAYS = 14
+_HISTORY_CVE_TTL_DAYS = 30
+_HISTORY_ENGLISH_TTL_DAYS = 90
+_HISTORY_REPO_TTL_DAYS = 14
+_HISTORY_MAX_ITEMS = 300
+_HISTORY_MAX_ENGLISH_WORDS = 500
+_HISTORY_PROMPT_MAX_ITEMS = 80
+
+_TRACKING_QUERY_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "hl",
+        "locale",
+        "mc_cid",
+        "mc_eid",
+        "ref",
+        "source",
+    }
+)
+_NON_DEDUP_CATEGORIES = frozenset({"weather", "train"})
+_NON_REPO_GITHUB_PREFIXES = frozenset(
+    {
+        "about",
+        "explore",
+        "features",
+        "login",
+        "marketplace",
+        "orgs",
+        "search",
+        "settings",
+        "signup",
+        "sponsors",
+        "topics",
+        "trending",
+        "users",
+    }
+)
+
+_CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+_ENGLISH_TITLE_RE = re.compile(r"\[English\]\s*([A-Za-z][A-Za-z\-']*)", re.IGNORECASE)
+_CATEGORY_PREFIX_RE = re.compile(r"^\s*\[([^\]]+)\]")
 
 # RSS media, atom, content, and Dublin Core namespace URIs
 _MEDIA_NS = "http://search.yahoo.com/mrss/"
@@ -246,8 +293,504 @@ def execute_with_retry(
     raise RuntimeError("Unreachable")
 
 
-def update_gist(gist_id: str, content: str) -> None:
-    """Updates a GitHub Gist with the provided content.
+def normalize_url(url: str) -> str:
+    """Normalizes a URL for deduplication by stripping tracking params, fragments, and trailing slashes."""
+    stripped = (url or "").strip()
+    if not stripped:
+        return ""
+    try:
+        parsed = urlparse(stripped)
+        if not parsed.scheme or not parsed.netloc:
+            return stripped
+        filtered_params = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if not k.lower().startswith("utm_")
+            and k.lower() not in _TRACKING_QUERY_PARAMS
+        ]
+        filtered_params.sort()
+        path = parsed.path.rstrip("/") if parsed.path != "/" else "/"
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                path,
+                parsed.params,
+                urlencode(filtered_params),
+                "",
+            )
+        )
+    except Exception:
+        return stripped
+
+
+def is_mutable_feed_like_url(url: str) -> bool:
+    """Returns True for URLs whose content updates over time at a fixed address."""
+    try:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.rstrip("/").lower()
+        if host.endswith("google.com") and path == "/search":
+            return True
+        if host == "github.com" and (
+            path.endswith("/releases") or path.startswith("/topics/")
+        ):
+            return True
+        if host.endswith("releasebot.io") and "/updates" in path:
+            return True
+        if host.endswith("wikipedia.org") and "/wiki/portal:" in path:
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def extract_category(title: str) -> str:
+    """Extracts the leading bracketed category name (lowercased) from an item title."""
+    match = _CATEGORY_PREFIX_RE.match(title or "")
+    return match.group(1).strip().lower() if match else ""
+
+
+def extract_cves(text: str) -> list[str]:
+    """Extracts unique uppercase CVE identifiers from text in appearance order."""
+    if not text:
+        return []
+    seen: set[str] = set()
+    cves: list[str] = []
+    for match in _CVE_RE.findall(text):
+        normalized = match.upper()
+        if normalized not in seen:
+            seen.add(normalized)
+            cves.append(normalized)
+    return cves
+
+
+def extract_english_word(title: str, link: str = "") -> str | None:
+    """Extracts the vocabulary word (lowercased) from an [English] item title or dictionary link."""
+    match = _ENGLISH_TITLE_RE.search(title or "")
+    if match:
+        return match.group(1).lower()
+    if link:
+        try:
+            parsed = urlparse(link.strip())
+            host = (parsed.hostname or "").lower()
+            if (
+                "dictionary.cambridge.org" in host
+                and "/dictionary/english/" in parsed.path
+            ):
+                word = parsed.path.rstrip("/").split("/")[-1].strip().lower()
+                if word and re.fullmatch(r"[a-z][a-z\-']*", word):
+                    return word
+        except Exception:
+            pass
+    return None
+
+
+def extract_github_repo(url: str) -> str | None:
+    """Extracts 'owner/repo' (lowercased) from a GitHub repository URL if applicable."""
+    try:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        if host not in ("github.com", "www.github.com"):
+            return None
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) < 2:
+            return None
+        owner, repo = parts[0].lower(), parts[1].lower()
+        if owner in _NON_REPO_GITHUB_PREFIXES:
+            return None
+        if repo.endswith(".git"):
+            repo = repo[:-4]
+        if not owner or not repo:
+            return None
+        return f"{owner}/{repo}"
+    except Exception:
+        return None
+
+
+def create_empty_history() -> dict[str, Any]:
+    """Creates an empty deduplication history structure."""
+    return {
+        "version": _HISTORY_VERSION,
+        "updated_at": "",
+        "items": [],
+        "cves": {},
+        "english_words": {},
+        "repos": {},
+    }
+
+
+def parse_history_json(raw_json: str | None) -> dict[str, Any]:
+    """Parses history.json safely, falling back to an empty history on errors."""
+    history = create_empty_history()
+    if not raw_json or not raw_json.strip():
+        return history
+    try:
+        data = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError) as e:
+        logger.warning(f"Failed to parse deduplication history JSON: {e}")
+        return history
+
+    if not isinstance(data, dict):
+        return history
+
+    raw_items = data.get("items")
+    if isinstance(raw_items, list):
+        valid_items: list[dict[str, str]] = []
+        for entry in raw_items:
+            if isinstance(entry, dict) and isinstance(entry.get("title"), str):
+                valid_items.append(
+                    {
+                        "date": str(entry.get("date", "")),
+                        "title": entry["title"],
+                        "url": str(entry.get("url", "")),
+                        "normalized_url": str(
+                            entry.get("normalized_url")
+                            or normalize_url(str(entry.get("url", "")))
+                        ),
+                        "category": str(entry.get("category", "")),
+                    }
+                )
+        history["items"] = valid_items
+
+    for dict_key in ("cves", "english_words", "repos"):
+        raw_map = data.get(dict_key)
+        if isinstance(raw_map, dict):
+            history[dict_key] = {
+                str(k): str(v)
+                for k, v in raw_map.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+
+    if isinstance(data.get("updated_at"), str):
+        history["updated_at"] = data["updated_at"]
+    return history
+
+
+def _parse_iso_date(date_str: str) -> date | None:
+    try:
+        return date.fromisoformat((date_str or "")[:10])
+    except ValueError:
+        return None
+
+
+def prune_history(
+    history: dict[str, Any],
+    reference_date: date | None = None,
+) -> dict[str, Any]:
+    """Removes expired entries from the deduplication history according to per-type TTLs."""
+    ref = reference_date or datetime.now().date()
+    item_cutoff = ref - timedelta(days=_HISTORY_ITEM_TTL_DAYS)
+    cve_cutoff = ref - timedelta(days=_HISTORY_CVE_TTL_DAYS)
+    english_cutoff = ref - timedelta(days=_HISTORY_ENGLISH_TTL_DAYS)
+    repo_cutoff = ref - timedelta(days=_HISTORY_REPO_TTL_DAYS)
+
+    pruned_items: list[dict[str, str]] = []
+    seen_norm_urls: set[str] = set()
+    for entry in reversed(history.get("items", [])):
+        entry_date = _parse_iso_date(entry.get("date", ""))
+        if entry_date is not None and entry_date < item_cutoff:
+            continue
+        norm_url = entry.get("normalized_url") or normalize_url(entry.get("url", ""))
+        dedup_key = norm_url or entry.get("title", "").strip()
+        if dedup_key and dedup_key in seen_norm_urls:
+            continue
+        if dedup_key:
+            seen_norm_urls.add(dedup_key)
+        pruned_items.append(entry)
+    pruned_items.reverse()
+    if len(pruned_items) > _HISTORY_MAX_ITEMS:
+        pruned_items = pruned_items[-_HISTORY_MAX_ITEMS:]
+
+    def _prune_map(
+        raw_map: dict[str, str], cutoff: date, max_len: int | None = None
+    ) -> dict[str, str]:
+        kept = [
+            (k, v)
+            for k, v in raw_map.items()
+            if (d := _parse_iso_date(v)) is None or d >= cutoff
+        ]
+        if max_len is not None and len(kept) > max_len:
+            kept.sort(key=lambda kv: kv[1])
+            kept = kept[-max_len:]
+        return dict(kept)
+
+    return {
+        "version": _HISTORY_VERSION,
+        "updated_at": history.get("updated_at", ""),
+        "items": pruned_items,
+        "cves": _prune_map(history.get("cves", {}), cve_cutoff),
+        "english_words": _prune_map(
+            history.get("english_words", {}),
+            english_cutoff,
+            max_len=_HISTORY_MAX_ENGLISH_WORDS,
+        ),
+        "repos": _prune_map(history.get("repos", {}), repo_cutoff),
+    }
+
+
+def extract_items_with_details(rss_content: str) -> list[dict[str, str]]:
+    """Parses RSS XML and extracts title, link, and description for each <item>."""
+    if not rss_content:
+        return []
+    try:
+        root = ET.fromstring(rss_content)
+        items: list[dict[str, str]] = []
+        for item in root.findall(".//item"):
+            title_el = item.find("title")
+            link_el = item.find("link")
+            desc_el = item.find("description")
+            if title_el is not None and link_el is not None:
+                items.append(
+                    {
+                        "title": title_el.text or "",
+                        "link": link_el.text or "",
+                        "description": (desc_el.text or "")
+                        if desc_el is not None
+                        else "",
+                    }
+                )
+        return items
+    except ET.ParseError as e:
+        logger.warning(f"Failed to parse RSS content for item extraction: {e}")
+        return []
+
+
+def update_history_from_rss(
+    history: dict[str, Any] | None,
+    rss_content: str,
+    current_date_str: str | None = None,
+) -> dict[str, Any]:
+    """Updates deduplication history with items, CVEs, English words, and repos from RSS XML."""
+    base = (
+        parse_history_json(json.dumps(history)) if history else create_empty_history()
+    )
+    today_str = current_date_str or datetime.now().strftime("%Y-%m-%d")
+    items: list[dict[str, str]] = list(base.get("items", []))
+    cves: dict[str, str] = dict(base.get("cves", {}))
+    english_words: dict[str, str] = dict(base.get("english_words", {}))
+    repos: dict[str, str] = dict(base.get("repos", {}))
+
+    for entry in extract_items_with_details(rss_content):
+        title = entry["title"].strip()
+        link = entry["link"].strip()
+        desc = entry["description"].strip()
+        cat = extract_category(title)
+
+        if cat in _NON_DEDUP_CATEGORIES:
+            continue
+
+        norm_url = normalize_url(link)
+        if title or norm_url:
+            items.append(
+                {
+                    "date": today_str,
+                    "title": title,
+                    "url": link,
+                    "normalized_url": norm_url,
+                    "category": cat,
+                }
+            )
+
+        for cve in extract_cves(f"{title} {desc} {link}"):
+            cves[cve] = today_str
+
+        eng_word = extract_english_word(title, link)
+        if eng_word:
+            english_words[eng_word] = today_str
+
+        repo = extract_github_repo(link)
+        if repo:
+            repos[repo] = today_str
+
+    updated = {
+        "version": _HISTORY_VERSION,
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "items": items,
+        "cves": cves,
+        "english_words": english_words,
+        "repos": repos,
+    }
+    return prune_history(updated, reference_date=_parse_iso_date(today_str))
+
+
+def build_dedup_sets(
+    previous_items: list[dict[str, str]] | None,
+    history: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Builds fast lookup sets and prompt summary lists from previous items and history."""
+    blocked_urls: set[str] = set()
+    blocked_cves: set[str] = set()
+    blocked_english_words: set[str] = set()
+    blocked_repos: set[str] = set()
+    recent_items: list[dict[str, str]] = []
+    seen_recent_keys: set[str] = set()
+
+    if history:
+        blocked_cves.update(k.upper() for k in history.get("cves", {}))
+        blocked_english_words.update(
+            k.lower() for k in history.get("english_words", {})
+        )
+        blocked_repos.update(k.lower() for k in history.get("repos", {}))
+        for entry in reversed(history.get("items", [])):
+            title = (entry.get("title") or "").strip()
+            url = (entry.get("url") or "").strip()
+            norm_url = (entry.get("normalized_url") or normalize_url(url)).strip()
+            cat = (entry.get("category") or extract_category(title)).lower()
+            if cat in _NON_DEDUP_CATEGORIES:
+                continue
+            if norm_url and not is_mutable_feed_like_url(norm_url):
+                blocked_urls.add(norm_url)
+            for cve in extract_cves(f"{title} {url}"):
+                blocked_cves.add(cve)
+            eng = extract_english_word(title, url)
+            if eng:
+                blocked_english_words.add(eng)
+            repo = extract_github_repo(url)
+            if repo:
+                blocked_repos.add(repo)
+            key = norm_url or title
+            if key and key not in seen_recent_keys:
+                seen_recent_keys.add(key)
+                recent_items.append(
+                    {
+                        "date": entry.get("date", ""),
+                        "title": title,
+                        "link": url,
+                    }
+                )
+
+    for prev in previous_items or []:
+        title = (prev.get("title") or "").strip()
+        url = (prev.get("link") or "").strip()
+        cat = extract_category(title)
+        if cat in _NON_DEDUP_CATEGORIES:
+            continue
+        norm_url = normalize_url(url)
+        if norm_url and not is_mutable_feed_like_url(norm_url):
+            blocked_urls.add(norm_url)
+        for cve in extract_cves(f"{title} {url}"):
+            blocked_cves.add(cve)
+        eng = extract_english_word(title, url)
+        if eng:
+            blocked_english_words.add(eng)
+        repo = extract_github_repo(url)
+        if repo:
+            blocked_repos.add(repo)
+        key = norm_url or title
+        if key and key not in seen_recent_keys:
+            seen_recent_keys.add(key)
+            recent_items.append({"date": "", "title": title, "link": url})
+
+    return {
+        "blocked_urls": blocked_urls,
+        "blocked_cves": blocked_cves,
+        "blocked_english_words": blocked_english_words,
+        "blocked_repos": blocked_repos,
+        "recent_items": recent_items[:_HISTORY_PROMPT_MAX_ITEMS],
+    }
+
+
+def filter_duplicate_rss_items(
+    xml_content: str,
+    dedup_sets: dict[str, Any],
+) -> str:
+    """Step 3 safety-net filter removing items matching blocked URLs, CVEs, or English words."""
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError:
+        return xml_content
+
+    channel = root.find("channel")
+    if channel is None:
+        return xml_content
+
+    blocked_urls: set[str] = set(dedup_sets.get("blocked_urls", set()))
+    blocked_cves: set[str] = set(dedup_sets.get("blocked_cves", set()))
+    blocked_words: set[str] = set(dedup_sets.get("blocked_english_words", set()))
+
+    seen_urls_in_batch: set[str] = set()
+    seen_cves_in_batch: set[str] = set()
+    seen_words_in_batch: set[str] = set()
+
+    removed_count = 0
+    for item in list(channel.findall("item")):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        desc = (item.findtext("description") or "").strip()
+        cat = extract_category(title)
+
+        if cat in _NON_DEDUP_CATEGORIES:
+            continue
+
+        reason: str | None = None
+        item_cves = extract_cves(f"{title} {desc} {link}")
+        matched_cves = [
+            c for c in item_cves if c in blocked_cves or c in seen_cves_in_batch
+        ]
+        if matched_cves:
+            reason = f"duplicate CVE {', '.join(matched_cves)}"
+
+        eng_word = extract_english_word(title, link)
+        if (
+            not reason
+            and eng_word
+            and (eng_word in blocked_words or eng_word in seen_words_in_batch)
+        ):
+            reason = f"duplicate English word '{eng_word}'"
+
+        norm_url = normalize_url(link)
+        if (
+            not reason
+            and norm_url
+            and not is_mutable_feed_like_url(norm_url)
+            and (norm_url in blocked_urls or norm_url in seen_urls_in_batch)
+        ):
+            reason = f"duplicate URL '{norm_url}'"
+
+        if reason:
+            logger.info(f"Step 3 dedup filter removed item '{title[:60]}': {reason}")
+            channel.remove(item)
+            removed_count += 1
+            continue
+
+        if norm_url and not is_mutable_feed_like_url(norm_url):
+            seen_urls_in_batch.add(norm_url)
+        seen_cves_in_batch.update(item_cves)
+        if eng_word:
+            seen_words_in_batch.add(eng_word)
+
+    if removed_count == 0:
+        return xml_content
+
+    serialized = ET.tostring(root, encoding="unicode")
+    serialized = ensure_xml_namespaces(serialized)
+    if not serialized.startswith("<?xml"):
+        serialized = '<?xml version="1.0" encoding="UTF-8"?>\n' + serialized
+    return serialized
+
+
+def _history_filepath_for(rss_filepath: str) -> str:
+    return f"{rss_filepath}.history.json"
+
+
+def save_history_to_file(history: dict[str, Any], rss_filepath: str) -> None:
+    """Saves deduplication history to a sidecar JSON file next to the local RSS output."""
+    history_path = _history_filepath_for(rss_filepath)
+    try:
+        with open(history_path, "w", encoding="utf-8") as f:
+            json.dump(history, f, ensure_ascii=False, indent=2)
+        logger.info(f"Successfully wrote deduplication history to {history_path}")
+    except OSError as e:
+        logger.warning(f"Failed to write deduplication history to {history_path}: {e}")
+
+
+def update_gist(
+    gist_id: str,
+    content: str,
+    extra_files: dict[str, str] | None = None,
+) -> None:
+    """Updates a GitHub Gist with the provided RSS content and optional extra files.
 
     This function updates the specified Gist with the new content provided.
     It requires the `GH_TOKEN` environment variable to be set.
@@ -255,6 +798,8 @@ def update_gist(gist_id: str, content: str) -> None:
     Args:
         gist_id (str): The ID of the Gist to update.
         content (str): The new content to write to the Gist.
+        extra_files (dict[str, str] | None): Optional mapping of additional
+            filenames to contents to update in the same Gist commit.
 
     Raises:
         SystemExit: If the GH_TOKEN environment variable is not set or if the request fails.
@@ -265,7 +810,11 @@ def update_gist(gist_id: str, content: str) -> None:
         sys.exit(1)
 
     headers = {"Authorization": f"token {token}"}
-    data = {"files": {"my_rss.xml": {"content": content}}}
+    files_payload: dict[str, dict[str, str]] = {_RSS_FILENAME: {"content": content}}
+    if extra_files:
+        for fname, fcontent in extra_files.items():
+            files_payload[fname] = {"content": fcontent}
+    data = {"files": files_payload}
 
     session = create_http_session()
     try:
@@ -287,6 +836,71 @@ def update_gist(gist_id: str, content: str) -> None:
             session.close()
 
 
+def _fetch_gist_files(gist_id: str) -> dict[str, str]:
+    """Fetches file contents from a GitHub Gist as a filename-to-content mapping."""
+    token = os.environ.get("GH_TOKEN")
+    if not token:
+        logger.warning("GH_TOKEN not set, cannot fetch previous Gist content.")
+        return {}
+
+    headers = {"Authorization": f"token {token}"}
+    session = create_http_session()
+    try:
+        response = session.get(
+            f"https://api.github.com/gists/{gist_id}",
+            headers=headers,
+            timeout=_REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        gist_data = response.json()
+        raw_files = gist_data.get("files", {})
+        result: dict[str, str] = {}
+        if isinstance(raw_files, dict):
+            for fname, meta in raw_files.items():
+                if isinstance(meta, dict) and isinstance(meta.get("content"), str):
+                    result[fname] = meta["content"]
+        return result
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"Failed to fetch previous Gist content: {e}")
+        return {}
+    finally:
+        if hasattr(session, "close"):
+            session.close()
+
+
+def get_previous_feed_state(
+    gist_id: str | None,
+    filepath: str | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Retrieves both previous RSS XML and deduplication history from a Gist or local files."""
+    if gist_id:
+        files = _fetch_gist_files(gist_id)
+        rss_content = files.get(_RSS_FILENAME)
+        raw_history = files.get(_HISTORY_FILENAME)
+        history = parse_history_json(raw_history) if raw_history is not None else None
+        return rss_content, history
+
+    rss_content: str | None = None
+    history: dict[str, Any] | None = None
+    if filepath and os.path.exists(filepath):
+        try:
+            with open(filepath, encoding="utf-8") as f:
+                rss_content = f.read()
+        except OSError as e:
+            logger.warning(f"Failed to read previous RSS from file: {e}")
+
+    if filepath:
+        history_path = _history_filepath_for(filepath)
+        if os.path.exists(history_path):
+            try:
+                with open(history_path, encoding="utf-8") as f:
+                    history = parse_history_json(f.read())
+            except OSError as e:
+                logger.warning(f"Failed to read deduplication history from file: {e}")
+
+    return rss_content, history
+
+
 def get_previous_rss_content(gist_id: str | None, filepath: str | None) -> str | None:
     """Retrieves the previous RSS content from a Gist or a local file.
 
@@ -297,40 +911,8 @@ def get_previous_rss_content(gist_id: str | None, filepath: str | None) -> str |
     Returns:
         str | None: The RSS content if successfully retrieved, None otherwise.
     """
-    if gist_id:
-        token = os.environ.get("GH_TOKEN")
-        if not token:
-            logger.warning("GH_TOKEN not set, cannot fetch previous Gist content.")
-            return None
-
-        headers = {"Authorization": f"token {token}"}
-        session = create_http_session()
-        try:
-            response = session.get(
-                f"https://api.github.com/gists/{gist_id}",
-                headers=headers,
-                timeout=_REQUEST_TIMEOUT,
-            )
-            response.raise_for_status()
-            gist_data = response.json()
-            if "my_rss.xml" in gist_data.get("files", {}):
-                return gist_data["files"]["my_rss.xml"].get("content")
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Failed to fetch previous Gist content: {e}")
-            return None
-        finally:
-            if hasattr(session, "close"):
-                session.close()
-
-    if filepath and os.path.exists(filepath):
-        try:
-            with open(filepath, encoding="utf-8") as f:
-                return f.read()
-        except OSError as e:
-            logger.warning(f"Failed to read previous RSS from file: {e}")
-            return None
-
-    return None
+    rss_content, _ = get_previous_feed_state(gist_id, filepath)
+    return rss_content
 
 
 def extract_previous_items(rss_content: str) -> list[dict[str, str]]:
@@ -342,21 +924,128 @@ def extract_previous_items(rss_content: str) -> list[dict[str, str]]:
     Returns:
         list[dict[str, str]]: A list of dictionaries, each containing 'title' and 'link'.
     """
-    if not rss_content:
-        return []
+    return [
+        {"title": entry["title"], "link": entry["link"]}
+        for entry in extract_items_with_details(rss_content)
+    ]
 
-    try:
-        root = ET.fromstring(rss_content)
-        items = []
-        for item in root.findall(".//item"):
-            title = item.find("title")
-            link = item.find("link")
-            if title is not None and link is not None:
-                items.append({"title": title.text or "", "link": link.text or ""})
-        return items
-    except ET.ParseError as e:
-        logger.warning(f"Failed to parse previous RSS content: {e}")
-        return []
+
+def _filter_search_sources(
+    unique_pairs: list[tuple[str, str]],
+    resolved_pairs: list[tuple[str, str]],
+    dedup_sets: dict[str, Any],
+) -> tuple[list[tuple[tuple[str, str], tuple[str, str]]], set[str]]:
+    """Filters out search sources that match blocked URLs or blocked CVEs.
+
+    Falls back to keeping all sources if filtering would leave zero sources.
+    """
+    blocked_urls: set[str] = dedup_sets.get("blocked_urls", set())
+    blocked_cves: set[str] = dedup_sets.get("blocked_cves", set())
+    if not blocked_urls and not blocked_cves:
+        return list(zip(unique_pairs, resolved_pairs)), set()
+
+    kept: list[tuple[tuple[str, str], tuple[str, str]]] = []
+    filtered_raw_urls: set[str] = set()
+    for orig_pair, resolved_pair in zip(unique_pairs, resolved_pairs):
+        orig_url, _ = orig_pair
+        resolved_url, resolved_title = resolved_pair
+        norm_url = normalize_url(resolved_url)
+
+        matched_cve = next(
+            (
+                cve
+                for cve in extract_cves(f"{resolved_title} {resolved_url}")
+                if cve in blocked_cves
+            ),
+            None,
+        )
+        url_blocked = (
+            bool(norm_url)
+            and not is_mutable_feed_like_url(norm_url)
+            and norm_url in blocked_urls
+        )
+
+        if matched_cve or url_blocked:
+            reason = f"CVE {matched_cve}" if matched_cve else f"URL {norm_url}"
+            logger.info(
+                f"Step 1 dedup filter excluded source '{resolved_title[:60]}' ({reason})."
+            )
+            filtered_raw_urls.add(orig_url)
+            filtered_raw_urls.add(resolved_url)
+            continue
+
+        kept.append((orig_pair, resolved_pair))
+
+    if not kept and unique_pairs:
+        logger.warning(
+            "All search sources matched deduplication history; keeping unfiltered sources for Step 2."
+        )
+        return list(zip(unique_pairs, resolved_pairs)), set()
+
+    return kept, filtered_raw_urls
+
+
+def _build_dedup_instruction(dedup_sets: dict[str, Any]) -> str:
+    """Builds the structured deduplication prompt block from recent items and blocklists."""
+    recent_items: list[dict[str, str]] = dedup_sets.get("recent_items", [])
+    blocked_cves: set[str] = dedup_sets.get("blocked_cves", set())
+    blocked_words: set[str] = dedup_sets.get("blocked_english_words", set())
+    blocked_repos: set[str] = dedup_sets.get("blocked_repos", set())
+
+    if (
+        not recent_items
+        and not blocked_cves
+        and not blocked_words
+        and not blocked_repos
+    ):
+        return ""
+
+    sections: list[str] = [
+        "\n### Deduplication Rules (System-Provided)",
+        "The following history is provided automatically by the system. "
+        "Do NOT repeat previously covered stories, CVEs, or English vocabulary words:",
+    ]
+
+    if recent_items:
+        lines = []
+        for item in recent_items:
+            date_prefix = f"[{item['date']}] " if item.get("date") else ""
+            lines.append(
+                f"- {date_prefix}Title: {item['title']}\n  Link: {item['link']}"
+            )
+        sections.append("#### Recently Published Items:\n" + "\n".join(lines))
+
+    if blocked_cves:
+        cve_list = ", ".join(sorted(blocked_cves))
+        sections.append(
+            "#### Blocked CVEs (Last 30 Days — NEVER cover these even from another news source):\n"
+            + cve_list
+        )
+
+    if blocked_words:
+        word_list = ", ".join(sorted(blocked_words))
+        sections.append(
+            "#### Blocked English Words (Last 90 Days — NEVER select these words or their derivatives):\n"
+            + word_list
+        )
+
+    if blocked_repos:
+        repo_list = ", ".join(sorted(blocked_repos))
+        sections.append(
+            "#### Recently Covered GitHub Repositories (Last 14 Days — SKIP unless a brand-new version release is confirmed):\n"
+            + repo_list
+        )
+
+    sections.append(
+        "Rules:\n"
+        "1. If a story in the current context describes the SAME event or CVE as "
+        "an item or Blocked CVE above, SKIP it even if the headline or source differs.\n"
+        "2. Any segment marked [ALREADY_COVERED_SKIP] in the Search Context refers to an "
+        "already-published source; SKIP it completely and NEVER assign another REF_ID to it.\n"
+        "3. If a mutable release/changelog URL now announces a genuinely NEW version number "
+        "not covered before, you MAY include it as a new entry.\n"
+    )
+    return "\n\n".join(sections) + "\n"
 
 
 def plan_search_queries(
@@ -957,6 +1646,8 @@ def generate_rss_content(
     enable_thumbnails: bool = False,
     feed_image_url: str | None = None,
     feed_self_url: str | None = None,
+    dedup_history: dict[str, Any] | None = None,
+    enable_dedup: bool = True,
 ) -> str:
     """Generates RSS content using a 4-step pipeline.
 
@@ -1083,13 +1774,26 @@ def generate_rss_content(
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-        # Assign global REF_IDs to deduplicated sources
+        dedup_sets = (
+            build_dedup_sets(previous_items, dedup_history)
+            if enable_dedup
+            else {
+                "blocked_urls": set(),
+                "blocked_cves": set(),
+                "blocked_english_words": set(),
+                "blocked_repos": set(),
+                "recent_items": [],
+            }
+        )
+        kept_pairs, filtered_raw_urls = _filter_search_sources(
+            unique_pairs, resolved_pairs, dedup_sets
+        )
+
+        # Assign global REF_IDs to deduplicated, non-duplicate sources
         url_map: dict[str, str] = {}
         raw_url_to_id: dict[str, str] = {}
         master_sources_context: list[str] = []
-        for i, (orig_pair, resolved_pair) in enumerate(
-            zip(unique_pairs, resolved_pairs), start=1
-        ):
+        for i, (orig_pair, resolved_pair) in enumerate(kept_pairs, start=1):
             source_id = f"REF_ID_{i}"
             resolved_url, resolved_title = resolved_pair
             orig_url, _ = orig_pair
@@ -1105,11 +1809,15 @@ def generate_rss_content(
             q_pairs = q_item["pairs"]
             q_summary = q_item["summary"]
 
-            # Map chunk tags [CHUNK_0] in q_summary to [REF_ID_X]
+            # Map chunk tags [CHUNK_0] in q_summary to [REF_ID_X] or skip marker
             for chunk_idx, (p_url, _) in enumerate(q_pairs):
                 ref_id = raw_url_to_id.get(p_url)
                 if ref_id:
                     q_summary = q_summary.replace(f"[CHUNK_{chunk_idx}]", f"[{ref_id}]")
+                elif p_url in filtered_raw_urls:
+                    q_summary = q_summary.replace(
+                        f"[CHUNK_{chunk_idx}]", "[ALREADY_COVERED_SKIP]"
+                    )
             # Clean up any leftover unmapped [CHUNK_\d+]
             q_summary = re.sub(r"\[CHUNK_\d+\]", "", q_summary)
 
@@ -1134,7 +1842,8 @@ def generate_rss_content(
         combined_context = "\n\n---\n\n".join(category_sections)
         master_context_str = "\n---\n".join(master_sources_context)
         logger.info(
-            f"Step 1 complete: {len(url_map)} unique sources across all queries."
+            f"Step 1 complete: {len(url_map)} unique sources across all queries "
+            f"({len(unique_pairs) - len(kept_pairs)} excluded by dedup)."
         )
 
         # --------------------------------------------------------------
@@ -1142,28 +1851,7 @@ def generate_rss_content(
         # --------------------------------------------------------------
         logger.info(f"Step 2: Generating RSS with {gen_model}...")
 
-        # Build deduplication instruction (CON-2: no fictional "DDB" reference)
-        dedup_instr = ""
-        if previous_items:
-            prev_items_str = "\n".join(
-                [
-                    f"- Title: {item['title']}\n  Link: {item['link']}"
-                    for item in previous_items
-                ]
-            )
-            dedup_instr = (
-                "\n### Deduplication Rules (System-Provided)\n"
-                "The following items were published in the PREVIOUS feed update "
-                "and are provided automatically by the system. "
-                "This IS the deduplication reference — do NOT include the same "
-                "story again unless there is genuinely new information:\n"
-                f"{prev_items_str}\n\n"
-                "1. If a story in the current context describes the SAME event as "
-                "an item above, SKIP it. Apply semantic understanding: same core "
-                "news = same story, even if the headline or source differs.\n"
-                "2. If a previously-covered URL now contains NEW, MORE RECENT "
-                "information not covered before, you MAY include it as a new entry.\n"
-            )
+        dedup_instr = _build_dedup_instruction(dedup_sets) if enable_dedup else ""
 
         generation_prompt = (
             f"User Requirement: {instruction}\n\n"
@@ -1238,6 +1926,10 @@ def generate_rss_content(
 
         # Ensure any used namespace prefixes (content:, dc:, atom:, media:) are declared
         content = ensure_xml_namespaces(content)
+
+        # Safety-net deduplication filter on generated items before thumbnail fetching
+        if enable_dedup:
+            content = filter_duplicate_rss_items(content, dedup_sets)
 
         # Optional: add <media:thumbnail> from og:image / twitter:image (CON-4)
         if enable_thumbnails:
@@ -1362,12 +2054,25 @@ def main() -> None:
 
     prev_content: str | None = None
     previous_items: list[dict[str, str]] = []
+    dedup_history: dict[str, Any] | None = None
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
     if not args.no_dedup or merge_enabled:
-        logger.info("Attempting to fetch previous RSS content...")
-        prev_content = get_previous_rss_content(gist_id, args.output)
-        if prev_content and not args.no_dedup:
-            previous_items = extract_previous_items(prev_content)
-            logger.info(f"Found {len(previous_items)} previous items to exclude.")
+        logger.info("Attempting to fetch previous RSS content and history...")
+        prev_content, dedup_history = get_previous_feed_state(gist_id, args.output)
+        if not args.no_dedup:
+            if prev_content:
+                previous_items = extract_previous_items(prev_content)
+                logger.info(f"Found {len(previous_items)} previous items to exclude.")
+                if dedup_history is None:
+                    dedup_history = update_history_from_rss(
+                        None, prev_content, current_date_str=today_str
+                    )
+                    logger.info(
+                        "Seeded initial deduplication history from previous RSS content."
+                    )
+            elif dedup_history is None:
+                logger.info("No previous RSS content or history found.")
         elif not prev_content:
             logger.info("No previous RSS content found.")
 
@@ -1381,19 +2086,38 @@ def main() -> None:
             enable_thumbnails=enable_thumbnails,
             feed_image_url=feed_image_url,
             feed_self_url=feed_self_url,
+            dedup_history=dedup_history,
+            enable_dedup=not args.no_dedup,
         )
     except RSSGenerationError as e:
         logger.error(f"RSS generation failed: {e}")
         sys.exit(1)
+
+    updated_history: dict[str, Any] | None = None
+    if not args.no_dedup:
+        updated_history = update_history_from_rss(
+            dedup_history, rss_content, current_date_str=today_str
+        )
 
     if merge_enabled and prev_content:
         rss_content = merge_rss_items(rss_content, prev_content, max_items=max_items)
 
     if args.output:
         save_to_file(rss_content, args.output)
+        if not gist_id and updated_history is not None:
+            save_history_to_file(updated_history, args.output)
 
     if gist_id:
-        update_gist(gist_id, rss_content)
+        extra_files = (
+            {
+                _HISTORY_FILENAME: json.dumps(
+                    updated_history, ensure_ascii=False, indent=2
+                )
+            }
+            if updated_history is not None
+            else None
+        )
+        update_gist(gist_id, rss_content, extra_files=extra_files)
 
     if not args.output and not gist_id:
         print(rss_content)
