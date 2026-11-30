@@ -11,9 +11,11 @@ Covers pure/testable functions:
   - URL replacement logic (via _restore_urls helper extracted inline)
 """
 
+import json
 import re
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils
+from datetime import date
 from typing import Any
 
 import pytest
@@ -27,19 +29,31 @@ from main import (
     _sanitize_xml_ampersands,
     _search_one_query,
     annotate_text_with_supports,
+    build_dedup_sets,
     create_http_session,
     ensure_xml_namespaces,
     execute_with_retry,
+    extract_cves,
+    extract_english_word,
+    extract_github_repo,
     extract_og_image,
     extract_previous_items,
+    filter_duplicate_rss_items,
     generate_rss_content,
+    get_previous_feed_state,
     get_previous_rss_content,
     inject_channel_metadata,
+    is_mutable_feed_like_url,
     is_safe_url,
     main,
     merge_rss_items,
+    normalize_url,
+    parse_history_json,
     plan_search_queries,
+    prune_history,
     resolve_grounding_redirect_url,
+    update_gist,
+    update_history_from_rss,
 )
 
 # ---------------------------------------------------------------------------
@@ -1285,16 +1299,16 @@ class TestMainGistIdEnvFallback:
         monkeypatch.setattr("sys.argv", ["main.py"])
 
         fetched_gist_ids: list[str | None] = []
-        updated_gists: list[tuple[str, str]] = []
+        updated_gists: list[tuple[str, str, dict[str, str] | None]] = []
 
-        def mock_get_prev(gist_id, filepath):
+        def mock_get_state(gist_id, filepath):
             fetched_gist_ids.append(gist_id)
-            return None
+            return None, None
 
-        def mock_update_gist(gist_id, content):
-            updated_gists.append((gist_id, content))
+        def mock_update_gist(gist_id, content, extra_files=None):
+            updated_gists.append((gist_id, content, extra_files))
 
-        monkeypatch.setattr("main.get_previous_rss_content", mock_get_prev)
+        monkeypatch.setattr("main.get_previous_feed_state", mock_get_state)
         monkeypatch.setattr(
             "main.generate_rss_content", lambda *args, **kwargs: RSS_WITH_ITEMS
         )
@@ -1303,4 +1317,381 @@ class TestMainGistIdEnvFallback:
         main()
 
         assert fetched_gist_ids == ["env_gist_123"]
-        assert updated_gists == [("env_gist_123", RSS_WITH_ITEMS)]
+        assert len(updated_gists) == 1
+        gist_id_arg, content_arg, extra_arg = updated_gists[0]
+        assert gist_id_arg == "env_gist_123"
+        assert content_arg == RSS_WITH_ITEMS
+        assert extra_arg is not None
+        assert "history.json" in extra_arg
+        parsed_hist = json.loads(extra_arg["history.json"])
+        assert len(parsed_hist["items"]) == 2
+
+    def test_no_dedup_skips_history_loading_and_updating(self, monkeypatch):
+        monkeypatch.setenv("GEMINI_API_KEY", "mock_key")
+        monkeypatch.setenv("RSS_CONFIG_PROMPT", "mock prompt")
+        monkeypatch.setenv("GIST_ID", "env_gist_123")
+        monkeypatch.setattr("sys.argv", ["main.py", "--no-dedup"])
+
+        updated_gists: list[tuple[str, str, dict[str, str] | None]] = []
+
+        def fail_get_state(*args, **kwargs):
+            raise AssertionError("Should not fetch state when --no-dedup without merge")
+
+        def mock_update_gist(gist_id, content, extra_files=None):
+            updated_gists.append((gist_id, content, extra_files))
+
+        monkeypatch.setattr("main.get_previous_feed_state", fail_get_state)
+        monkeypatch.setattr(
+            "main.generate_rss_content", lambda *args, **kwargs: RSS_WITH_ITEMS
+        )
+        monkeypatch.setattr("main.update_gist", mock_update_gist)
+
+        main()
+
+        assert updated_gists == [("env_gist_123", RSS_WITH_ITEMS, None)]
+
+
+# ---------------------------------------------------------------------------
+# Deduplication history & filtering (Plan 1 + Plan 2)
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizationAndExtractors:
+    def test_normalize_url_strips_tracking_params_fragment_and_trailing_slash(self):
+        url = "HTTPS://Example.COM/article/123/?utm_source=x&locale=en&id=42#section"
+        assert normalize_url(url) == "https://example.com/article/123?id=42"
+
+    def test_normalize_url_preserves_youtube_watch_and_weather_query(self):
+        yt = "https://www.youtube.com/watch?v=abc123&utm_medium=share"
+        assert normalize_url(yt) == "https://www.youtube.com/watch?v=abc123"
+        weather = "https://www.google.com/search?q=weather+in+kobe"
+        assert normalize_url(weather) == weather
+
+    def test_is_mutable_feed_like_url(self):
+        assert is_mutable_feed_like_url(
+            "https://www.google.com/search?q=weather+in+kobe"
+        )
+        assert is_mutable_feed_like_url(
+            "https://github.com/google-gemini/gemini-cli/releases"
+        )
+        assert is_mutable_feed_like_url("https://releasebot.io/updates/anthropic")
+        assert not is_mutable_feed_like_url(
+            "https://github.com/google-gemini/gemini-cli/releases/tag/v0.70.0"
+        )
+        assert not is_mutable_feed_like_url("https://github.com/nilbuild/diffity")
+
+    def test_extract_cves_dedups_and_uppercases(self):
+        text = "Patch cve-2026-119618 and CVE-2026-114938 (see CVE-2026-119618)"
+        assert extract_cves(text) == ["CVE-2026-119618", "CVE-2026-114938"]
+
+    def test_extract_english_word_from_title_or_cambridge_link(self):
+        assert (
+            extract_english_word("[English] Consolidate: 統合する", "") == "consolidate"
+        )
+        assert (
+            extract_english_word(
+                "Vocabulary",
+                "https://dictionary.cambridge.org/dictionary/english/contingency",
+            )
+            == "contingency"
+        )
+        assert extract_english_word("[AI] Release", "https://example.com/ai") is None
+
+    def test_extract_github_repo(self):
+        assert (
+            extract_github_repo("https://github.com/nilbuild/diffity/releases")
+            == "nilbuild/diffity"
+        )
+        assert extract_github_repo("https://github.com/topics/ai-agents") is None
+
+
+class TestHistoryManagement:
+    def test_parse_history_json_handles_malformed_input(self):
+        parsed = parse_history_json("{not valid json")
+        assert parsed["items"] == []
+        assert parsed["cves"] == {}
+        assert parsed["english_words"] == {}
+
+    def test_prune_history_respects_per_type_ttls(self):
+        history = {
+            "version": 1,
+            "updated_at": "2026-11-30T09:00:00+09:00",
+            "items": [
+                {
+                    "date": "2026-11-10",
+                    "title": "[AI] Old item",
+                    "url": "https://example.com/old",
+                    "normalized_url": "https://example.com/old",
+                    "category": "ai",
+                },
+                {
+                    "date": "2026-11-25",
+                    "title": "[AI] Recent item",
+                    "url": "https://example.com/recent",
+                    "normalized_url": "https://example.com/recent",
+                    "category": "ai",
+                },
+            ],
+            "cves": {
+                "CVE-2026-00001": "2026-10-20",
+                "CVE-2026-119618": "2026-11-20",
+            },
+            "english_words": {
+                "obsolete": "2026-08-01",
+                "consolidate": "2026-10-15",
+            },
+            "repos": {
+                "old/repo": "2026-11-01",
+                "nilbuild/diffity": "2026-11-25",
+            },
+        }
+        pruned = prune_history(history, reference_date=date(2026, 11, 30))
+        assert [i["title"] for i in pruned["items"]] == ["[AI] Recent item"]
+        assert list(pruned["cves"].keys()) == ["CVE-2026-119618"]
+        assert list(pruned["english_words"].keys()) == ["consolidate"]
+        assert list(pruned["repos"].keys()) == ["nilbuild/diffity"]
+
+    def test_update_history_from_rss_skips_weather_and_records_entities(self):
+        rss = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Feed</title>
+  <item>
+    <title>[Weather] 神戸の天気</title>
+    <link>https://www.google.com/search?q=weather+in+kobe</link>
+    <description>Sunny</description>
+  </item>
+  <item>
+    <title>[Security] Apache mod_http2 flaw (CVE-2026-119618)</title>
+    <link>https://access.redhat.com/security/cve/cve-2026-119618?utm_source=rss</link>
+    <description>Critical RCE</description>
+  </item>
+  <item>
+    <title>[English] consolidate: 統合する</title>
+    <link>https://dictionary.cambridge.org/dictionary/english/consolidate</link>
+    <description>Business verb</description>
+  </item>
+  <item>
+    <title>[AI] diffity tool</title>
+    <link>https://github.com/nilbuild/diffity</link>
+    <description>Diff viewer</description>
+  </item>
+</channel></rss>
+"""
+        updated = update_history_from_rss(None, rss, current_date_str="2026-11-30")
+        titles = [it["title"] for it in updated["items"]]
+        assert "[Weather] 神戸の天気" not in titles
+        assert len(titles) == 3
+        assert updated["cves"] == {"CVE-2026-119618": "2026-11-30"}
+        assert updated["english_words"] == {"consolidate": "2026-11-30"}
+        assert updated["repos"] == {"nilbuild/diffity": "2026-11-30"}
+
+
+class TestDedupFiltering:
+    def test_filter_duplicate_rss_items_blocks_cve_across_sources_and_english_words(
+        self,
+    ):
+        history = {
+            "version": 1,
+            "items": [
+                {
+                    "date": "2026-11-28",
+                    "title": "[Tech] Zenn article",
+                    "url": "https://zenn.dev/author/articles/abc",
+                    "normalized_url": "https://zenn.dev/author/articles/abc",
+                    "category": "tech",
+                }
+            ],
+            "cves": {"CVE-2026-119618": "2026-11-28"},
+            "english_words": {"consolidate": "2026-11-22"},
+            "repos": {},
+        }
+        dedup_sets = build_dedup_sets([], history)
+
+        candidate_xml = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Feed</title>
+  <item>
+    <title>[Weather] 神戸の天気</title>
+    <link>https://www.google.com/search?q=weather+in+kobe</link>
+    <description>Weather</description>
+  </item>
+  <item>
+    <title>[Security] Apache mod_http2 issue (CVE-2026-119618)</title>
+    <link>https://socprime.com/blog/other-article</link>
+    <description>Different source, same CVE</description>
+  </item>
+  <item>
+    <title>[English] consolidate: 統合する</title>
+    <link>https://dictionary.cambridge.org/dictionary/english/consolidate</link>
+    <description>Repeated word</description>
+  </item>
+  <item>
+    <title>[Tech] Zenn article with locale param</title>
+    <link>https://zenn.dev/author/articles/abc?locale=en</link>
+    <description>Same URL after normalization</description>
+  </item>
+  <item>
+    <title>[AI] Antigravity CLI v1.5.21</title>
+    <link>https://github.com/google-antigravity/antigravity-cli/releases</link>
+    <description>Mutable releases URL stays allowed</description>
+  </item>
+  <item>
+    <title>[English] corroborate: 裏付ける</title>
+    <link>https://dictionary.cambridge.org/dictionary/english/corroborate</link>
+    <description>Fresh word</description>
+  </item>
+</channel></rss>
+"""
+        filtered = filter_duplicate_rss_items(candidate_xml, dedup_sets)
+        root = ET.fromstring(filtered)
+        titles = [it.findtext("title") for it in root.findall(".//item")]
+        assert titles == [
+            "[Weather] 神戸の天気",
+            "[AI] Antigravity CLI v1.5.21",
+            "[English] corroborate: 裏付ける",
+        ]
+
+    def test_generate_rss_content_excludes_blocked_sources_in_step1_and_items_in_step3(
+        self, monkeypatch
+    ):
+        history = {
+            "version": 1,
+            "items": [
+                {
+                    "date": "2026-11-29",
+                    "title": "[AI] diffity",
+                    "url": "https://github.com/nilbuild/diffity",
+                    "normalized_url": "https://github.com/nilbuild/diffity",
+                    "category": "ai",
+                }
+            ],
+            "cves": {"CVE-2026-119618": "2026-11-28"},
+            "english_words": {"contingency": "2026-11-28"},
+            "repos": {"nilbuild/diffity": "2026-11-29"},
+        }
+
+        captured_prompt: dict[str, str] = {}
+
+        class MockResponse:
+            def __init__(self, text):
+                self.text = text
+
+        # Model tries to reference REF_ID_1 (fresh) AND still outputs blocked English word
+        llm_xml = (
+            '<rss version="2.0"><channel><title>Feed</title>'
+            "<item><title>[AI] Fresh Tool</title><link>REF_ID_1</link>"
+            '<guid isPermaLink="true">REF_ID_1</guid>'
+            "<description>Fresh summary</description></item>"
+            "<item><title>[English] contingency: 不測の事態</title>"
+            "<link>https://dictionary.cambridge.org/dictionary/english/contingency</link>"
+            "<description>Should be filtered by Step 3</description></item>"
+            "</channel></rss>"
+        )
+
+        class MockModels:
+            def generate_content(self, model, contents, config=None):
+                captured_prompt["contents"] = contents
+                return MockResponse(llm_xml)
+
+        class MockClient:
+            def __init__(self, api_key):
+                self.models = MockModels()
+
+        monkeypatch.setattr("main.Client", MockClient)
+        monkeypatch.setattr("main.plan_search_queries", lambda *a, **kw: ["q_mix"])
+        monkeypatch.setattr(
+            "main._search_one_query",
+            lambda *a, **kw: (
+                [
+                    ("https://github.com/nilbuild/diffity", "diffity"),
+                    (
+                        "https://access.redhat.com/security/cve/cve-2026-119618",
+                        "Apache mod_http2 CVE-2026-119618",
+                    ),
+                    ("https://example.com/fresh-tool", "Fresh Tool"),
+                ],
+                "Old tool [CHUNK_0], Apache flaw [CHUNK_1], New tool [CHUNK_2].",
+            ),
+        )
+
+        result = generate_rss_content(
+            api_key="mock_key",
+            instruction="mock prompt",
+            dedup_history=history,
+        )
+
+        prompt_str = captured_prompt["contents"]
+        assert "Blocked CVEs" in prompt_str
+        assert "CVE-2026-119618" in prompt_str
+        assert "Blocked English Words" in prompt_str
+        assert "contingency" in prompt_str
+        assert "nilbuild/diffity" in prompt_str
+        assert "[ALREADY_COVERED_SKIP]" in prompt_str
+        assert "ID: REF_ID_1 | Title: Fresh Tool" in prompt_str
+
+        root = ET.fromstring(result)
+        items = root.findall(".//item")
+        assert len(items) == 1
+        assert items[0].findtext("title") == "[AI] Fresh Tool"
+        assert items[0].findtext("link") == "https://example.com/fresh-tool"
+
+
+class TestGistStateAndExtraFiles:
+    def test_get_previous_feed_state_reads_rss_and_history_from_gist(self, monkeypatch):
+        monkeypatch.setenv("GH_TOKEN", "mock_token")
+        hist_payload = json.dumps(
+            {
+                "version": 1,
+                "items": [],
+                "cves": {"CVE-2026-119618": "2026-11-29"},
+                "english_words": {"consolidate": "2026-11-22"},
+                "repos": {},
+            }
+        )
+
+        class MockResponse:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "files": {
+                        "my_rss.xml": {"content": "<rss/>"},
+                        "history.json": {"content": hist_payload},
+                    }
+                }
+
+        class MockSession:
+            def get(self, url, headers=None, timeout=None):
+                return MockResponse()
+
+        monkeypatch.setattr("main.create_http_session", MockSession)
+        rss, hist = get_previous_feed_state(gist_id="gist1", filepath=None)
+        assert rss == "<rss/>"
+        assert hist is not None
+        assert hist["cves"] == {"CVE-2026-119618": "2026-11-29"}
+        assert hist["english_words"] == {"consolidate": "2026-11-22"}
+
+    def test_update_gist_includes_extra_files(self, monkeypatch):
+        monkeypatch.setenv("GH_TOKEN", "mock_token")
+        sent_payloads: list[Any] = []
+
+        class MockResponse:
+            def raise_for_status(self):
+                pass
+
+        class MockSession:
+            def patch(self, url, headers=None, json=None, timeout=None):
+                sent_payloads.append(json)
+                return MockResponse()
+
+        monkeypatch.setattr("main.create_http_session", MockSession)
+        update_gist("gist1", "<rss/>", extra_files={"history.json": '{"version": 1}'})
+        assert sent_payloads == [
+            {
+                "files": {
+                    "my_rss.xml": {"content": "<rss/>"},
+                    "history.json": {"content": '{"version": 1}'},
+                }
+            }
+        ]
