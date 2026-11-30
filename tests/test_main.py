@@ -1818,7 +1818,10 @@ class TestPubDateSanitizationAndPromptInjection:
         assert today_year in ch_pub
         assert today_year in item_pub
 
-    def test_update_history_from_rss_uses_item_pubdate_when_seeding(self):
+    def test_update_history_from_rss_uses_item_pubdate_when_seeding(self, monkeypatch):
+        import os
+        import time
+
         prev_rss = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Feed</title>
@@ -1836,12 +1839,25 @@ class TestPubDateSanitizationAndPromptInjection:
   </item>
 </channel></rss>"""
 
-        seeded = update_history_from_rss(
-            None,
-            prev_rss,
-            current_date_str="2026-12-01",
-            use_item_pubdate=True,
-        )
+        orig_tz = os.environ.get("TZ") if "TZ" in os.environ else None
+        monkeypatch.setenv("TZ", "UTC")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        try:
+            seeded = update_history_from_rss(
+                None,
+                prev_rss,
+                current_date_str="2026-12-01",
+                use_item_pubdate=True,
+            )
+        finally:
+            if orig_tz is None:
+                monkeypatch.delenv("TZ", raising=False)
+            else:
+                monkeypatch.setenv("TZ", orig_tz)
+            if hasattr(time, "tzset"):
+                time.tzset()
+
         dates_by_title = {it["title"]: it["date"] for it in seeded["items"]}
         assert dates_by_title["[AI] Yesterday item"] == "2026-11-30"
         assert dates_by_title["[AI] Corrupted stale date item"] == "2026-12-01"

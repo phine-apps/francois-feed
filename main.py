@@ -530,19 +530,14 @@ def prune_history(
     }
 
 
-def _parse_rss_pubdate_date(pubdate_str: str, local_tz: Any = None) -> date | None:
-    """Parses an RFC 822/2822 RSS <pubDate> string into a local calendar date."""
+def _parse_rss_pubdate_date(pubdate_str: str) -> date | None:
+    """Parses an RFC 822/2822 RSS <pubDate> string into its calendar date."""
     if not pubdate_str or not pubdate_str.strip():
         return None
     try:
         dt = parsedate_to_datetime(pubdate_str.strip())
     except (TypeError, ValueError):
         return None
-    if dt.tzinfo is None:
-        if local_tz is not None:
-            dt = dt.replace(tzinfo=local_tz)
-    elif local_tz is not None:
-        dt = dt.astimezone(local_tz)
     return dt.date()
 
 
@@ -607,9 +602,7 @@ def update_history_from_rss(
 
         item_date_str = today_str
         if use_item_pubdate:
-            parsed_date = _parse_rss_pubdate_date(
-                entry.get("pubDate", ""), local_tz=local_now.tzinfo
-            )
+            parsed_date = _parse_rss_pubdate_date(entry.get("pubDate", ""))
             if parsed_date is not None and min_seed_date <= parsed_date <= ref_date:
                 item_date_str = parsed_date.isoformat()
 
