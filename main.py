@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 import xml.sax.saxutils
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from datetime import date, datetime, timedelta
+from email.utils import format_datetime, parsedate_to_datetime
 from typing import Any, Callable, TypeVar
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -529,8 +530,24 @@ def prune_history(
     }
 
 
+def _parse_rss_pubdate_date(pubdate_str: str, local_tz: Any = None) -> date | None:
+    """Parses an RFC 822/2822 RSS <pubDate> string into a local calendar date."""
+    if not pubdate_str or not pubdate_str.strip():
+        return None
+    try:
+        dt = parsedate_to_datetime(pubdate_str.strip())
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        if local_tz is not None:
+            dt = dt.replace(tzinfo=local_tz)
+    elif local_tz is not None:
+        dt = dt.astimezone(local_tz)
+    return dt.date()
+
+
 def extract_items_with_details(rss_content: str) -> list[dict[str, str]]:
-    """Parses RSS XML and extracts title, link, and description for each <item>."""
+    """Parses RSS XML and extracts title, link, description, and pubDate for each <item>."""
     if not rss_content:
         return []
     try:
@@ -540,6 +557,7 @@ def extract_items_with_details(rss_content: str) -> list[dict[str, str]]:
             title_el = item.find("title")
             link_el = item.find("link")
             desc_el = item.find("description")
+            pub_el = item.find("pubDate")
             if title_el is not None and link_el is not None:
                 items.append(
                     {
@@ -547,6 +565,9 @@ def extract_items_with_details(rss_content: str) -> list[dict[str, str]]:
                         "link": link_el.text or "",
                         "description": (desc_el.text or "")
                         if desc_el is not None
+                        else "",
+                        "pubDate": (pub_el.text or "").strip()
+                        if pub_el is not None
                         else "",
                     }
                 )
@@ -560,12 +581,16 @@ def update_history_from_rss(
     history: dict[str, Any] | None,
     rss_content: str,
     current_date_str: str | None = None,
+    use_item_pubdate: bool = False,
 ) -> dict[str, Any]:
     """Updates deduplication history with items, CVEs, English words, and repos from RSS XML."""
     base = (
         parse_history_json(json.dumps(history)) if history else create_empty_history()
     )
-    today_str = current_date_str or datetime.now().strftime("%Y-%m-%d")
+    local_now = datetime.now().astimezone()
+    today_str = current_date_str or local_now.strftime("%Y-%m-%d")
+    ref_date = _parse_iso_date(today_str) or local_now.date()
+    min_seed_date = ref_date - timedelta(days=_HISTORY_ITEM_TTL_DAYS)
     items: list[dict[str, str]] = list(base.get("items", []))
     cves: dict[str, str] = dict(base.get("cves", {}))
     english_words: dict[str, str] = dict(base.get("english_words", {}))
@@ -580,11 +605,19 @@ def update_history_from_rss(
         if cat in _NON_DEDUP_CATEGORIES:
             continue
 
+        item_date_str = today_str
+        if use_item_pubdate:
+            parsed_date = _parse_rss_pubdate_date(
+                entry.get("pubDate", ""), local_tz=local_now.tzinfo
+            )
+            if parsed_date is not None and min_seed_date <= parsed_date <= ref_date:
+                item_date_str = parsed_date.isoformat()
+
         norm_url = normalize_url(link)
         if title or norm_url:
             items.append(
                 {
-                    "date": today_str,
+                    "date": item_date_str,
                     "title": title,
                     "url": link,
                     "normalized_url": norm_url,
@@ -593,25 +626,25 @@ def update_history_from_rss(
             )
 
         for cve in extract_cves(f"{title} {desc} {link}"):
-            cves[cve] = today_str
+            cves[cve] = item_date_str
 
         eng_word = extract_english_word(title, link)
         if eng_word:
-            english_words[eng_word] = today_str
+            english_words[eng_word] = item_date_str
 
         repo = extract_github_repo(link)
         if repo:
-            repos[repo] = today_str
+            repos[repo] = item_date_str
 
     updated = {
         "version": _HISTORY_VERSION,
-        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "updated_at": local_now.isoformat(timespec="seconds"),
         "items": items,
         "cves": cves,
         "english_words": english_words,
         "repos": repos,
     }
-    return prune_history(updated, reference_date=_parse_iso_date(today_str))
+    return prune_history(updated, reference_date=ref_date)
 
 
 def build_dedup_sets(
@@ -1052,6 +1085,7 @@ def plan_search_queries(
     client: Client,
     instruction: str,
     model: str,
+    current_date: str | None = None,
 ) -> list[str]:
     """Step 0: Uses an LLM to derive targeted search queries from the RSS instruction.
 
@@ -1064,12 +1098,15 @@ def plan_search_queries(
         client (Client): Authenticated Gemini API client.
         instruction (str): The RSS configuration prompt (RSS_CONFIG_PROMPT).
         model (str): The Gemini model to use for planning.
+        current_date (str | None): Optional ISO date string for recency context.
 
     Returns:
         list[str]: A list of 3-6 search query strings. Returns [] on failure.
     """
+    date_str = current_date or datetime.now().strftime("%Y-%m-%d")
     planning_prompt = (
         "You are a search query planner for an RSS feed generator.\n"
+        f"Current date: {date_str}.\n"
         "Read the RSS configuration below and produce 3 to 6 specific Google "
         "search queries that together would cover all the required content categories.\n"
         "Rules:\n"
@@ -1501,6 +1538,83 @@ def inject_channel_metadata(
     return serialized
 
 
+def sanitize_rss_pubdates(
+    xml_content: str,
+    reference_now: datetime | None = None,
+    max_age_days: int = 7,
+) -> str:
+    """Validates and normalizes channel and item <pubDate> values to RFC 822 in local timezone.
+
+    Ensures <channel><pubDate> (and <lastBuildDate> if present) reflects the actual
+    generation timestamp, and replaces missing, unparseable, future, or stale
+    <item><pubDate> values with staggered recent timestamps before reference_now.
+    """
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError as e:
+        logger.warning(f"Could not parse XML for pubDate sanitization: {e}")
+        return xml_content
+
+    channel = root.find("channel")
+    if channel is None:
+        return xml_content
+
+    now = reference_now if reference_now is not None else datetime.now().astimezone()
+    if now.tzinfo is None:
+        now = now.astimezone()
+    now_rfc822 = format_datetime(now)
+
+    ch_pub = channel.find("pubDate")
+    if ch_pub is None:
+        ch_pub = ET.SubElement(channel, "pubDate")
+    ch_pub.text = now_rfc822
+
+    ch_last_build = channel.find("lastBuildDate")
+    if ch_last_build is not None:
+        ch_last_build.text = now_rfc822
+
+    earliest_allowed = now - timedelta(days=max_age_days)
+    latest_allowed = now + timedelta(minutes=5)
+    corrected_count = 0
+
+    for idx, item in enumerate(channel.findall("item")):
+        fallback_dt = now - timedelta(minutes=15 * (idx + 1))
+        pub_el = item.find("pubDate")
+        raw_pub = (pub_el.text or "").strip() if pub_el is not None else ""
+
+        parsed_dt: datetime | None = None
+        if raw_pub:
+            try:
+                candidate_dt = parsedate_to_datetime(raw_pub)
+                if candidate_dt.tzinfo is None:
+                    candidate_dt = candidate_dt.replace(tzinfo=now.tzinfo)
+                else:
+                    candidate_dt = candidate_dt.astimezone(now.tzinfo)
+                if earliest_allowed <= candidate_dt <= latest_allowed:
+                    parsed_dt = min(candidate_dt, now)
+            except (TypeError, ValueError):
+                parsed_dt = None
+
+        if parsed_dt is None or pub_el is None:
+            if pub_el is None:
+                pub_el = ET.SubElement(item, "pubDate")
+            pub_el.text = format_datetime(fallback_dt)
+            corrected_count += 1
+        else:
+            pub_el.text = format_datetime(parsed_dt)
+
+    if corrected_count:
+        logger.warning(
+            f"Sanitized {corrected_count} invalid, future, or stale item <pubDate> value(s)."
+        )
+
+    serialized = ET.tostring(root, encoding="unicode")
+    serialized = ensure_xml_namespaces(serialized)
+    if not serialized.startswith("<?xml"):
+        serialized = '<?xml version="1.0" encoding="UTF-8"?>\n' + serialized
+    return serialized
+
+
 def merge_rss_items(
     new_xml: str,
     previous_xml: str | None,
@@ -1679,13 +1793,17 @@ def generate_rss_content(
     """
     try:
         client: Client = Client(api_key=api_key)
-        current_date = datetime.now().strftime("%Y-%m-%d")
+        now = datetime.now().astimezone()
+        current_date = now.strftime("%Y-%m-%d")
+        current_rfc822 = format_datetime(now)
 
         # --------------------------------------------------------------
         # Step 0: Query Planning
         # --------------------------------------------------------------
         logger.info("Step 0: Planning search queries from instruction...")
-        queries = plan_search_queries(client, instruction, search_model)
+        queries = plan_search_queries(
+            client, instruction, search_model, current_date=current_date
+        )
 
         # Fallback: if planning fails, use a single broad search
         if not queries:
@@ -1854,6 +1972,8 @@ def generate_rss_content(
         dedup_instr = _build_dedup_instruction(dedup_sets) if enable_dedup else ""
 
         generation_prompt = (
+            f"Current Date and Time: {now.strftime('%Y-%m-%d %H:%M:%S %z')} "
+            f"(RFC 822: {current_rfc822})\n\n"
             f"User Requirement: {instruction}\n\n"
             f"Search Context by Topic:\n{combined_context}\n\n"
             f"All Available Sources (ID-masked Reference):\n{master_context_str}\n\n"
@@ -1866,8 +1986,8 @@ def generate_rss_content(
             "3. For items generated from your own knowledge (such as daily English vocabulary, quotes, or general knowledge items not found in the Search Context), you MUST use real, appropriate public URLs (e.g., a standard dictionary URL for vocabulary items like https://dictionary.cambridge.org/dictionary/english/<word>, or a search URL like https://www.google.com/search?q=weather+in+<city> (replacing <city> with the lowercase English name of the target city, e.g., 'tokyo') for weather). NEVER reuse or map these to any of the REF_ID_X placeholders.\n"
             "4. Add a category prefix in brackets to each <title> (e.g., '[Weather]', '[AI]', '[News]', '[Book]', '[Quote]'), AND include a matching <category> element (e.g., <category>AI</category>) in each <item>.\n"
             "5. Include a <dc:creator> element in each <item> indicating the source publication name (or 'Francois Feed AI' for self-generated knowledge items).\n"
-            "6. For <pubDate>, use the specific publication time if mentioned in the context. "
-            "If not mentioned, assign a realistic, varied time within the last 24 hours so that items are not all identical.\n"
+            "6. For <channel><pubDate> and every <item><pubDate>, ALWAYS anchor on the Current Date and Time above (NEVER copy any example date shown in the User Requirement). "
+            "Use the specific publication time if mentioned in the context (only if recent and not in the future); otherwise assign a realistic, varied RFC 822 time within the 24 hours BEFORE Current Date and Time so that items are not all identical.\n"
             "7. If no relevant sources or NEW updates are available for a specific topic, SKIP it entirely. "
             "NEVER generate entries like 'no news found' or 'No new announcements or updates were confirmed'.\n"
             "8. If a total number of items is requested (e.g., '30 items'), you MUST fulfill this by adding more items from the categories that DO have valid sources. "
@@ -1930,6 +2050,9 @@ def generate_rss_content(
         # Safety-net deduplication filter on generated items before thumbnail fetching
         if enable_dedup:
             content = filter_duplicate_rss_items(content, dedup_sets)
+
+        # Normalize and validate channel/item <pubDate> values against local current time
+        content = sanitize_rss_pubdates(content, reference_now=now)
 
         # Optional: add <media:thumbnail> from og:image / twitter:image (CON-4)
         if enable_thumbnails:
@@ -2066,7 +2189,10 @@ def main() -> None:
                 logger.info(f"Found {len(previous_items)} previous items to exclude.")
                 if dedup_history is None:
                     dedup_history = update_history_from_rss(
-                        None, prev_content, current_date_str=today_str
+                        None,
+                        prev_content,
+                        current_date_str=today_str,
+                        use_item_pubdate=True,
                     )
                     logger.info(
                         "Seeded initial deduplication history from previous RSS content."

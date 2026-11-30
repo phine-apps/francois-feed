@@ -15,7 +15,8 @@ import json
 import re
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import pytest
@@ -52,6 +53,7 @@ from main import (
     plan_search_queries,
     prune_history,
     resolve_grounding_redirect_url,
+    sanitize_rss_pubdates,
     update_gist,
     update_history_from_rss,
 )
@@ -1695,3 +1697,151 @@ class TestGistStateAndExtraFiles:
                 }
             }
         ]
+
+
+class TestPubDateSanitizationAndPromptInjection:
+    def test_sanitize_rss_pubdates_fixes_stale_future_invalid_and_missing(self):
+        jst = timezone(timedelta(hours=9))
+        ref_now = datetime(2026, 12, 1, 7, 30, 0, tzinfo=jst)
+        rss = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Feed</title>
+  <pubDate>Wed, 11 Mar 2026 09:00:00 +0900</pubDate>
+  <lastBuildDate>Wed, 11 Mar 2026 09:00:00 +0900</lastBuildDate>
+  <item>
+    <title>Stale example date</title>
+    <link>https://example.com/1</link>
+    <pubDate>Wed, 11 Mar 2026 06:30:00 +0900</pubDate>
+  </item>
+  <item>
+    <title>Future date</title>
+    <link>https://example.com/2</link>
+    <pubDate>Wed, 02 Dec 2026 09:00:00 +0900</pubDate>
+  </item>
+  <item>
+    <title>Valid UTC date normalized to JST</title>
+    <link>https://example.com/3</link>
+    <pubDate>Mon, 30 Nov 2026 20:00:00 +0000</pubDate>
+  </item>
+  <item>
+    <title>Invalid or missing date</title>
+    <link>https://example.com/4</link>
+    <pubDate>not-a-date</pubDate>
+  </item>
+</channel></rss>"""
+
+        sanitized = sanitize_rss_pubdates(rss, reference_now=ref_now)
+        root = ET.fromstring(sanitized)
+        ch = root.find("channel")
+        assert ch is not None
+
+        ch_pub = parsedate_to_datetime(ch.findtext("pubDate", ""))
+        ch_build = parsedate_to_datetime(ch.findtext("lastBuildDate", ""))
+        assert ch_pub == ref_now
+        assert ch_build == ref_now
+        assert "+0900" in ch.findtext("pubDate", "")
+
+        items = ch.findall("item")
+        assert len(items) == 4
+
+        dt0 = parsedate_to_datetime(items[0].findtext("pubDate", ""))
+        dt1 = parsedate_to_datetime(items[1].findtext("pubDate", ""))
+        dt2 = parsedate_to_datetime(items[2].findtext("pubDate", ""))
+        dt3 = parsedate_to_datetime(items[3].findtext("pubDate", ""))
+
+        # Stale, future, and invalid items are replaced with staggered timestamps <= ref_now
+        assert dt0 == ref_now - timedelta(minutes=15)
+        assert dt1 == ref_now - timedelta(minutes=30)
+        assert dt3 == ref_now - timedelta(minutes=60)
+        # Valid recent UTC date is preserved and converted to +0900 (2026-12-01 05:00 JST)
+        assert dt2 == datetime(2026, 12, 1, 5, 0, 0, tzinfo=jst)
+        assert "+0900" in items[2].findtext("pubDate", "")
+
+    def test_generate_rss_content_injects_current_datetime_and_sanitizes_pubdates(
+        self, monkeypatch
+    ):
+        captured: dict[str, Any] = {}
+
+        class MockResponse:
+            def __init__(self, text):
+                self.text = text
+
+        stale_llm_xml = (
+            '<rss version="2.0"><channel><title>Feed</title>'
+            "<pubDate>Wed, 11 Mar 2026 09:00:00 +0900</pubDate>"
+            "<item><title>[AI] Test</title><link>REF_ID_1</link>"
+            '<guid isPermaLink="true">REF_ID_1</guid>'
+            "<pubDate>Wed, 11 Mar 2026 08:15:00 +0900</pubDate>"
+            "<description>Summary</description></item>"
+            "</channel></rss>"
+        )
+
+        class MockModels:
+            def generate_content(self, model, contents, config=None):
+                captured["gen_prompt"] = contents
+                return MockResponse(stale_llm_xml)
+
+        class MockClient:
+            def __init__(self, api_key):
+                self.models = MockModels()
+
+        def mock_plan(client, instruction, model, current_date=None):
+            captured["plan_current_date"] = current_date
+            return ["q1"]
+
+        monkeypatch.setattr("main.Client", MockClient)
+        monkeypatch.setattr("main.plan_search_queries", mock_plan)
+        monkeypatch.setattr(
+            "main._search_one_query",
+            lambda *a, **kw: (
+                [("https://example.com/news", "News")],
+                "Summary [CHUNK_0]",
+            ),
+        )
+
+        result = generate_rss_content(
+            api_key="mock_key",
+            instruction="例: Wed, 11 Mar 2026 09:00:00 +0900",
+        )
+
+        assert captured["plan_current_date"] is not None
+        assert "Current Date and Time:" in captured["gen_prompt"]
+        assert "RFC 822:" in captured["gen_prompt"]
+
+        root = ET.fromstring(result)
+        ch_pub = root.findtext("./channel/pubDate") or ""
+        item_pub = root.findtext("./channel/item/pubDate") or ""
+        assert "11 Mar 2026" not in ch_pub
+        assert "11 Mar 2026" not in item_pub
+        today_year = str(datetime.now().astimezone().year)
+        assert today_year in ch_pub
+        assert today_year in item_pub
+
+    def test_update_history_from_rss_uses_item_pubdate_when_seeding(self):
+        prev_rss = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Feed</title>
+  <item>
+    <title>[AI] Yesterday item</title>
+    <link>https://example.com/yesterday</link>
+    <pubDate>Mon, 30 Nov 2026 08:15:00 +0900</pubDate>
+    <description>Desc</description>
+  </item>
+  <item>
+    <title>[AI] Corrupted stale date item</title>
+    <link>https://example.com/stale</link>
+    <pubDate>Wed, 11 Mar 2026 08:15:00 +0900</pubDate>
+    <description>Desc</description>
+  </item>
+</channel></rss>"""
+
+        seeded = update_history_from_rss(
+            None,
+            prev_rss,
+            current_date_str="2026-12-01",
+            use_item_pubdate=True,
+        )
+        dates_by_title = {it["title"]: it["date"] for it in seeded["items"]}
+        assert dates_by_title["[AI] Yesterday item"] == "2026-11-30"
+        assert dates_by_title["[AI] Corrupted stale date item"] == "2026-12-01"
