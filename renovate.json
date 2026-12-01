@@ -1,0 +1,44 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":enablePreCommit"
+  ],
+  "timezone": "Asia/Tokyo",
+  "schedule": [
+    "* 9-10 * * 1"
+  ],
+  "prConcurrentLimit": 10,
+  "packageRules": [
+    {
+      "description": "Wait 7 days after release before opening PRs for Python (PyPI) and GitHub Actions",
+      "matchManagers": [
+        "pep621",
+        "github-actions"
+      ],
+      "minimumReleaseAge": "7 days",
+      "internalChecksFilter": "strict"
+    },
+    {
+      "description": "Group all Python (pyproject.toml / uv.lock) updates together",
+      "matchManagers": [
+        "pep621"
+      ],
+      "groupName": "python-dependencies"
+    },
+    {
+      "description": "Group all GitHub Actions updates together",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github-actions"
+    },
+    {
+      "description": "Group all pre-commit hook updates together",
+      "matchManagers": [
+        "pre-commit"
+      ],
+      "groupName": "pre-commit"
+    }
+  ]
+}
