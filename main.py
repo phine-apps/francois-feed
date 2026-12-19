@@ -3,6 +3,7 @@
 # http://opensource.org/licenses/mit-license.php
 
 import argparse
+import html
 import ipaddress
 import json
 import logging
@@ -14,8 +15,9 @@ import time
 import xml.etree.ElementTree as ET
 import xml.sax.saxutils
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
+from html.parser import HTMLParser
 from typing import Any, Callable, TypeVar
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -109,21 +111,148 @@ _XML_NAMESPACES: dict[str, str] = {
 for _prefix, _uri in _XML_NAMESPACES.items():
     ET.register_namespace(_prefix, _uri)
 
-# Regexes to extract og:image (primary) and twitter:image (fallback) from HTML
-_OG_IMAGE_RE = re.compile(
-    r"<meta[^>]+?(?:"
-    r"property=[\"']og:image[\"'][^>]+?content=[\"']([^\"']+)[\"']"
-    r"|content=[\"']([^\"']+)[\"'][^>]+?property=[\"']og:image[\"']"
-    r")",
-    re.IGNORECASE | re.DOTALL,
+_JST = timezone(timedelta(hours=9))
+_META_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([A-Za-z0-9._-]+)", re.IGNORECASE)
+_TZ_ABBREV_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "JST": 9,
+    "KST": 9,
+    "EST": -5,
+    "EDT": -4,
+    "CST": -6,
+    "CDT": -5,
+    "MST": -7,
+    "MDT": -6,
+    "PST": -8,
+    "PDT": -7,
+}
+_SEMVER_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._+-]{1,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u30a0-\u30ff]{2,}")
+_TITLE_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "new",
+        "news",
+        "update",
+        "updates",
+        "release",
+        "releases",
+        "guide",
+        "tool",
+        "tools",
+        "ai",
+        "agent",
+        "agents",
+        "2025",
+        "2026",
+        "2027",
+    }
 )
-_TWITTER_IMAGE_RE = re.compile(
-    r"<meta[^>]+?(?:"
-    r"(?:name|property)=[\"']twitter:image[\"'][^>]+?content=[\"']([^\"']+)[\"']"
-    r"|content=[\"']([^\"']+)[\"'][^>]+?(?:name|property)=[\"']twitter:image[\"']"
-    r")",
-    re.IGNORECASE | re.DOTALL,
-)
+_DEAD_HTTP_STATUSES = frozenset({404, 410, 451})
+
+
+class _HTMLMetadataParser(HTMLParser):
+    """Linear-time HTML parser for extracting title, og:title, og:image, and twitter:image."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.og_title: str | None = None
+        self.og_image: str | None = None
+        self.twitter_image: str | None = None
+        self._in_title = False
+        self._title_parts: list[str] = []
+
+    @property
+    def html_title(self) -> str | None:
+        joined = "".join(self._title_parts).strip()
+        return joined or None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_lower = tag.lower()
+        if tag_lower == "title":
+            self._in_title = True
+            return
+        if tag_lower != "meta":
+            return
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs if k}
+        content = attr_map.get("content", "")
+        if not content:
+            return
+        prop = attr_map.get("property", "").lower()
+        name = attr_map.get("name", "").lower()
+        if prop == "og:title" or name == "og:title":
+            if self.og_title is None:
+                self.og_title = content
+        elif prop == "og:image" or name == "og:image":
+            if self.og_image is None:
+                self.og_image = content
+        elif prop == "twitter:image" or name == "twitter:image":
+            if self.twitter_image is None:
+                self.twitter_image = content
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._title_parts.append(data)
+
+
+def _parse_html_metadata(html_text: str) -> dict[str, str | None]:
+    """Extracts og:title, <title>, og:image, and twitter:image in O(N) time."""
+    parser = _HTMLMetadataParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        pass
+    return {
+        "og_title": parser.og_title,
+        "html_title": parser.html_title,
+        "og_image": parser.og_image,
+        "twitter_image": parser.twitter_image,
+    }
+
+
+def _decode_html_bytes(raw_bytes: bytes, resp: Any) -> str:
+    """Decodes HTML bytes without falling into requests' ISO-8859-1 text/html default."""
+    headers = getattr(resp, "headers", None) or {}
+    content_type = headers.get("Content-Type") or headers.get("content-type") or ""
+    if "charset=" in content_type.lower():
+        encoding = getattr(resp, "encoding", None) or "utf-8"
+        return raw_bytes.decode(encoding, errors="replace")
+
+    resp_enc = getattr(resp, "encoding", None)
+    if isinstance(resp_enc, str) and resp_enc.lower() not in (
+        "iso-8859-1",
+        "latin-1",
+        "latin1",
+    ):
+        return raw_bytes.decode(resp_enc, errors="replace")
+
+    head_ascii = raw_bytes[:4096].decode("ascii", errors="ignore")
+    meta_match = _META_CHARSET_RE.search(head_ascii)
+    if meta_match:
+        try:
+            return raw_bytes.decode(meta_match.group(1), errors="replace")
+        except LookupError:
+            pass
+
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        apparent = getattr(resp, "apparent_encoding", None) or "utf-8"
+        return raw_bytes.decode(apparent, errors="replace")
 
 
 def create_http_session(
@@ -325,25 +454,96 @@ def normalize_url(url: str) -> str:
         return stripped
 
 
+def _host_matches_domain(host: str, domain: str) -> bool:
+    """Returns True if host equals domain or is a subdomain of domain."""
+    return host == domain or host.endswith(f".{domain}")
+
+
+def _is_github_release_url(url: str) -> bool:
+    """Returns True for GitHub repository releases listing or tag release URLs."""
+    try:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.rstrip("/").lower()
+        if host not in ("github.com", "www.github.com"):
+            return False
+        return path.endswith("/releases") or "/releases/tag/" in path
+    except Exception:
+        return False
+
+
 def is_mutable_feed_like_url(url: str) -> bool:
     """Returns True for URLs whose content updates over time at a fixed address."""
     try:
         parsed = urlparse((url or "").strip())
         host = (parsed.hostname or "").lower()
         path = parsed.path.rstrip("/").lower()
-        if host.endswith("google.com") and path == "/search":
+        if _host_matches_domain(host, "google.com") and path == "/search":
             return True
-        if host == "github.com" and (
-            path.endswith("/releases") or path.startswith("/topics/")
-        ):
+        if host in ("github.com", "www.github.com") and path.endswith("/releases"):
             return True
-        if host.endswith("releasebot.io") and "/updates" in path:
+        if _host_matches_domain(host, "releasebot.io") and "/updates" in path:
             return True
-        if host.endswith("wikipedia.org") and "/wiki/portal:" in path:
+        if _host_matches_domain(host, "wikipedia.org") and "/wiki/portal:" in path:
             return True
         return False
     except Exception:
         return False
+
+
+def is_generic_hub_url(url: str) -> bool:
+    """Returns True for generic index/topic/listing pages rather than specific articles or repos."""
+    try:
+        parsed = urlparse((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.rstrip("/").lower()
+        if host in ("github.com", "www.github.com"):
+            if (
+                path in ("", "/trending", "/explore", "/search", "/topics")
+                or path.startswith("/trending/")
+                or path.startswith("/topics/")
+            ):
+                return True
+        if host == "news.ycombinator.com":
+            query_keys = {
+                k.lower() for k, _ in parse_qsl(parsed.query, keep_blank_values=True)
+            }
+            if path != "/item" or "id" not in query_keys:
+                return True
+        if host in ("reddit.com", "www.reddit.com", "old.reddit.com"):
+            if re.fullmatch(r"/r/[^/]+(?:/(?:hot|new|top|rising))?", path):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _extract_title_tokens(title: str) -> set[str]:
+    """Extracts normalized ASCII words and Kanji/Katakana bigrams for title similarity."""
+    cleaned = _CATEGORY_PREFIX_RE.sub("", title or "").strip().lower()
+    tokens: set[str] = set()
+    for word in _ASCII_TOKEN_RE.findall(cleaned):
+        if word not in _TITLE_STOPWORDS:
+            tokens.add(word)
+    for run in _CJK_RUN_RE.findall(cleaned):
+        if len(run) == 2:
+            tokens.add(run)
+        else:
+            for idx in range(len(run) - 1):
+                tokens.add(run[idx : idx + 2])
+    return tokens
+
+
+def _compute_title_similarity(title_a: str, title_b: str) -> float:
+    """Computes Sørensen-Dice similarity between two item titles."""
+    tokens_a = _extract_title_tokens(title_a)
+    tokens_b = _extract_title_tokens(title_b)
+    if len(tokens_a) < 3 or len(tokens_b) < 3:
+        return 0.0
+    overlap = len(tokens_a & tokens_b)
+    if overlap < 2:
+        return 0.0
+    return (2.0 * overlap) / (len(tokens_a) + len(tokens_b))
 
 
 def extract_category(title: str) -> str:
@@ -376,7 +576,7 @@ def extract_english_word(title: str, link: str = "") -> str | None:
             parsed = urlparse(link.strip())
             host = (parsed.hostname or "").lower()
             if (
-                "dictionary.cambridge.org" in host
+                host == "dictionary.cambridge.org"
                 and "/dictionary/english/" in parsed.path
             ):
                 word = parsed.path.rstrip("/").split("/")[-1].strip().lower()
@@ -721,7 +921,7 @@ def filter_duplicate_rss_items(
     xml_content: str,
     dedup_sets: dict[str, Any],
 ) -> str:
-    """Step 3 safety-net filter removing items matching blocked URLs, CVEs, or English words."""
+    """Step 3 safety-net filter removing items matching blocked URLs, CVEs, repos, English words, or similar titles."""
     try:
         root = ET.fromstring(xml_content)
     except ET.ParseError:
@@ -734,10 +934,18 @@ def filter_duplicate_rss_items(
     blocked_urls: set[str] = set(dedup_sets.get("blocked_urls", set()))
     blocked_cves: set[str] = set(dedup_sets.get("blocked_cves", set()))
     blocked_words: set[str] = set(dedup_sets.get("blocked_english_words", set()))
+    blocked_repos: set[str] = set(dedup_sets.get("blocked_repos", set()))
+    recent_titles: list[tuple[str, str]] = [
+        (extract_category(it.get("title", "")), (it.get("title") or "").strip())
+        for it in dedup_sets.get("recent_items", [])
+        if (it.get("title") or "").strip()
+    ]
 
     seen_urls_in_batch: set[str] = set()
     seen_cves_in_batch: set[str] = set()
     seen_words_in_batch: set[str] = set()
+    seen_repos_in_batch: set[str] = set()
+    seen_titles_in_batch: list[tuple[str, str]] = []
 
     removed_count = 0
     for item in list(channel.findall("item")):
@@ -774,6 +982,34 @@ def filter_duplicate_rss_items(
         ):
             reason = f"duplicate URL '{norm_url}'"
 
+        repo = extract_github_repo(link)
+        item_semvers = {m.lower() for m in _SEMVER_RE.findall(title)}
+        is_versioned_release = bool(
+            repo and _is_github_release_url(norm_url) and item_semvers
+        )
+        if not reason and repo:
+            if repo in seen_repos_in_batch or (
+                repo in blocked_repos and not is_versioned_release
+            ):
+                reason = f"duplicate GitHub repo '{repo}'"
+
+        if not reason and title and cat != "english":
+            item_cve_set = set(item_cves)
+            for prev_cat, prev_title in recent_titles + seen_titles_in_batch:
+                if item_cve_set:
+                    prev_cves = set(extract_cves(prev_title))
+                    if prev_cves and prev_cves.isdisjoint(item_cve_set):
+                        continue
+                if is_versioned_release:
+                    prev_semvers = {m.lower() for m in _SEMVER_RE.findall(prev_title)}
+                    if not prev_semvers or prev_semvers.isdisjoint(item_semvers):
+                        continue
+                threshold = 0.45 if (cat and cat == prev_cat) else 0.55
+                sim = _compute_title_similarity(title, prev_title)
+                if sim >= threshold:
+                    reason = f"similar title ({sim:.2f}) to '{prev_title[:50]}'"
+                    break
+
         if reason:
             logger.info(f"Step 3 dedup filter removed item '{title[:60]}': {reason}")
             channel.remove(item)
@@ -785,6 +1021,10 @@ def filter_duplicate_rss_items(
         seen_cves_in_batch.update(item_cves)
         if eng_word:
             seen_words_in_batch.add(eng_word)
+        if repo:
+            seen_repos_in_batch.add(repo)
+        if title:
+            seen_titles_in_batch.append((cat, title))
 
     if removed_count == 0:
         return xml_content
@@ -1079,6 +1319,8 @@ def plan_search_queries(
     instruction: str,
     model: str,
     current_date: str | None = None,
+    has_live_weather: bool = False,
+    recent_topics: list[str] | None = None,
 ) -> list[str]:
     """Step 0: Uses an LLM to derive targeted search queries from the RSS instruction.
 
@@ -1092,22 +1334,40 @@ def plan_search_queries(
         instruction (str): The RSS configuration prompt (RSS_CONFIG_PROMPT).
         model (str): The Gemini model to use for planning.
         current_date (str | None): Optional ISO date string for recency context.
+        has_live_weather (bool): If True, skip generating a weather search query.
+        recent_topics (list[str] | None): Recent item titles to encourage query diversity.
 
     Returns:
-        list[str]: A list of 3-6 search query strings. Returns [] on failure.
+        list[str]: A list of 5-8 search query strings. Returns [] on failure.
     """
     date_str = current_date or datetime.now().strftime("%Y-%m-%d")
+    weather_rule = (
+        "- Live weather data is already fetched directly from the official API, "
+        "so do NOT generate a weather search query.\n"
+        if has_live_weather
+        else ""
+    )
+    diversity_block = ""
+    if recent_topics:
+        sample = "\n".join(f"- {t}" for t in recent_topics[:25])
+        diversity_block = (
+            "\nRecently covered topics (avoid narrow queries that only resurface "
+            "the exact same sub-themes; diversify angles and keywords):\n"
+            f"{sample}\n"
+        )
     planning_prompt = (
         "You are a search query planner for an RSS feed generator.\n"
         f"Current date: {date_str}.\n"
-        "Read the RSS configuration below and produce 3 to 6 specific Google "
-        "search queries that together would cover all the required content categories.\n"
+        "Read the RSS configuration below and produce 5 to 8 specific Google "
+        "search queries that together cover every required content category.\n"
         "Rules:\n"
         "- Output ONLY a valid JSON array of strings. No explanation, no markdown.\n"
         "- Each query must be concrete and targeted (include site: filters where helpful).\n"
-        "- English queries are preferred for global news; Japanese is fine for local topics.\n"
+        "- English queries are preferred for global tech/security/news; Japanese is fine for local Japan topics.\n"
         "- Vocabulary / word-of-the-day categories do NOT need a search query "
-        "(the model generates them from its own knowledge).\n\n"
+        "(the model generates them from its own knowledge).\n"
+        f"{weather_rule}"
+        f"{diversity_block}\n"
         f"RSS Configuration:\n{instruction}"
     )
     try:
@@ -1363,10 +1623,71 @@ def resolve_grounding_redirect_url(url: str, max_hops: int = 5) -> str:
     return current_url
 
 
+def _safe_http_get(
+    session: requests.Session,
+    url: str,
+    *,
+    timeout: int | float,
+    headers: dict[str, str],
+    stream: bool = True,
+    max_redirects: int = 5,
+) -> Any | None:
+    """Performs a GET with manual per-hop SSRF validation so private redirect targets are never contacted."""
+    current_url = url
+    for _ in range(max_redirects + 1):
+        if not is_safe_url(current_url):
+            return None
+        resp = session.get(
+            current_url,
+            timeout=timeout,
+            headers=headers,
+            allow_redirects=False,
+            stream=stream,
+        )
+        if not _is_response_chain_safe(resp):
+            if hasattr(resp, "close"):
+                resp.close()
+            return None
+        status = getattr(resp, "status_code", None)
+        resp_headers = getattr(resp, "headers", None) or {}
+        location = resp_headers.get("Location") or resp_headers.get("location")
+        if isinstance(status, int) and 300 <= status < 400 and location:
+            if hasattr(resp, "close"):
+                resp.close()
+            next_url = urljoin(current_url, location)
+            if not is_safe_url(next_url):
+                return None
+            current_url = next_url
+            continue
+        return resp
+    return None
+
+
+def _read_response_bytes(resp: Any, max_bytes: int) -> bytes:
+    """Reads up to max_bytes from a streamed or mocked HTTP response."""
+    iter_content = getattr(resp, "iter_content", None)
+    if callable(iter_content):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in iter_content(chunk_size=16384):
+            if not chunk:
+                continue
+            remaining = max_bytes - total
+            if remaining <= 0:
+                break
+            chunks.append(chunk[:remaining])
+            total += min(len(chunk), remaining)
+            if total >= max_bytes:
+                break
+        return b"".join(chunks)
+    raw = getattr(resp, "content", b"")
+    return raw[:max_bytes] if isinstance(raw, (bytes, bytearray)) else b""
+
+
 def extract_og_image(url: str, session: requests.Session) -> str | None:
     """Fetches a URL and extracts the og:image meta tag value.
 
-    Validates URL safety before and after redirects to mitigate SSRF, bounds
+    Validates URL safety before each redirect hop to mitigate SSRF, bounds
     response reading to 512KB to prevent memory exhaustion, and always closes
     the streamed response.
 
@@ -1383,44 +1704,530 @@ def extract_og_image(url: str, session: requests.Session) -> str | None:
 
     resp: Any = None
     try:
-        resp = session.get(
+        resp = _safe_http_get(
+            session,
             url,
             timeout=8,
             headers={"User-Agent": "Mozilla/5.0 (compatible; FrancoisFeed/1.0)"},
-            allow_redirects=True,
             stream=True,
         )
-        if not _is_response_chain_safe(resp):
-            logger.debug(
-                f"Skipping unsafe redirect target for og:image: {getattr(resp, 'url', url)}"
-            )
+        if resp is None:
+            logger.debug(f"Skipping unsafe redirect target for og:image: {url}")
             return None
         resp.raise_for_status()
 
-        # Safely read up to 512KB of the head content to extract og:image
-        byte_chunks: list[bytes] = []
-        total_bytes = 0
-        max_bytes = 512 * 1024
-        for chunk in resp.iter_content(chunk_size=16384):
-            if chunk:
-                byte_chunks.append(chunk)
-                total_bytes += len(chunk)
-                if total_bytes >= max_bytes:
-                    break
-        text = b"".join(byte_chunks).decode(resp.encoding or "utf-8", errors="replace")
+        raw_bytes = _read_response_bytes(resp, 512 * 1024)
+        text = _decode_html_bytes(raw_bytes, resp)
+        meta = _parse_html_metadata(text)
 
-        for pattern in (_OG_IMAGE_RE, _TWITTER_IMAGE_RE):
-            match = pattern.search(text)
-            if match:
-                img_url = match.group(1) or match.group(2)
-                if img_url and is_safe_url(img_url):
-                    return img_url
+        for key in ("og_image", "twitter_image"):
+            img_url = meta.get(key)
+            if img_url and is_safe_url(img_url):
+                return img_url
     except Exception:
         pass
     finally:
         if resp is not None and hasattr(resp, "close"):
             resp.close()
     return None
+
+
+def _parse_int_temp(val: Any) -> int | None:
+    """Safely parses a JMA temperature value into an integer, returning None for invalid/empty entries."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_jma_weather_forecast(
+    area_code: str,
+    region_name: str | None = None,
+    city_name: str | None = None,
+    reference_now: datetime | None = None,
+) -> str | None:
+    """Fetches official weather forecast data from the Japan Meteorological Agency (JMA) JSON API."""
+    code = (area_code or "").strip()
+    if not re.fullmatch(r"[0-9]{6}", code):
+        logger.warning(
+            f"Invalid WEATHER_JMA_AREA_CODE '{code}'; expected 6 ASCII digits."
+        )
+        return None
+
+    api_url = urlunparse(
+        (
+            "https",
+            "www.jma.go.jp",
+            f"/bosai/forecast/data/forecast/{code}.json",
+            "",
+            "",
+            "",
+        )
+    )
+    official_link = urlunparse(
+        (
+            "https",
+            "www.jma.go.jp",
+            "/bosai/forecast/",
+            "",
+            "",
+            f"area_type=offices&area_code={code}",
+        )
+    )
+    session = create_http_session(total_retries=2, respect_retry_after_header=False)
+    try:
+        resp = session.get(api_url, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        logger.warning(f"Failed to fetch JMA weather forecast ({code}): {e}")
+        return None
+    finally:
+        if hasattr(session, "close"):
+            session.close()
+
+    if not isinstance(data, list) or not data:
+        return None
+
+    short_term = data[0] if isinstance(data[0], dict) else {}
+    publishing_office = str(short_term.get("publishingOffice", "気象庁"))
+    report_datetime = str(short_term.get("reportDatetime", ""))
+    time_series = short_term.get("timeSeries", [])
+    if not isinstance(time_series, list) or not time_series:
+        return None
+
+    now_raw = reference_now or datetime.now(_JST)
+    now = (
+        now_raw.replace(tzinfo=_JST)
+        if now_raw.tzinfo is None
+        else now_raw.astimezone(_JST)
+    )
+    today_iso = now.strftime("%Y-%m-%d")
+
+    def _pick_area(
+        areas: list[dict[str, Any]], preferred: str | None
+    ) -> dict[str, Any] | None:
+        if not areas:
+            return None
+        if preferred:
+            pref_clean = preferred.strip()
+            for area_entry in areas:
+                name = str(area_entry.get("area", {}).get("name", ""))
+                if pref_clean in name:
+                    return area_entry
+        return areas[0]
+
+    # timeSeries[0]: weather text & winds
+    ts_weather = time_series[0] if len(time_series) > 0 else {}
+    weather_area = _pick_area(ts_weather.get("areas", []), region_name)
+    resolved_region = (
+        str(weather_area.get("area", {}).get("name", "")) if weather_area else ""
+    )
+    weather_lines: list[str] = []
+    if weather_area:
+        w_times = ts_weather.get("timeDefines", [])
+        weathers = weather_area.get("weathers", [])
+        winds = weather_area.get("winds", [])
+        for idx, t_def in enumerate(w_times[:2]):
+            w_txt = (
+                re.sub(r"\s+", " ", str(weathers[idx]).replace("\u3000", " ")).strip()
+                if idx < len(weathers) and weathers[idx] is not None
+                else ""
+            )
+            wind_txt = (
+                re.sub(r"\s+", " ", str(winds[idx]).replace("\u3000", " ")).strip()
+                if idx < len(winds) and winds[idx] is not None
+                else ""
+            )
+            day_label = "本日" if str(t_def)[:10] == today_iso else str(t_def)[:10]
+            if w_txt:
+                line = f"{day_label}: {w_txt}"
+                if wind_txt:
+                    line += f" (風: {wind_txt})"
+                weather_lines.append(line)
+
+    # timeSeries[1]: 6-hour precipitation probabilities (PoPs)
+    pop_parts: list[str] = []
+    if len(time_series) > 1:
+        ts_pop = time_series[1]
+        pop_area = _pick_area(ts_pop.get("areas", []), region_name)
+        if pop_area:
+            p_times = ts_pop.get("timeDefines", [])
+            pops = pop_area.get("pops", [])
+            for idx, t_def in enumerate(p_times):
+                if idx >= len(pops) or pops[idx] in (None, ""):
+                    continue
+                t_str = str(t_def)
+                if t_str[:10] == today_iso:
+                    hour_str = t_str[11:16] if len(t_str) >= 16 else t_str
+                    pop_parts.append(f"{hour_str}〜 {pops[idx]}%")
+
+    # timeSeries[2]: temperatures
+    resolved_city = ""
+    temp_summary = ""
+    if len(time_series) > 2:
+        ts_temp = time_series[2]
+        temp_area = _pick_area(ts_temp.get("areas", []), city_name)
+        if temp_area:
+            resolved_city = str(temp_area.get("area", {}).get("name", ""))
+            t_times = ts_temp.get("timeDefines", [])
+            temps = temp_area.get("temps", [])
+            today_nums: list[int] = []
+            tomorrow_nums: list[int] = []
+            tomorrow_iso = (now.date() + timedelta(days=1)).isoformat()
+            for idx, t_def in enumerate(t_times):
+                if idx >= len(temps):
+                    continue
+                parsed_temp = _parse_int_temp(temps[idx])
+                if parsed_temp is None:
+                    continue
+                t_str = str(t_def)
+                if t_str[:10] == today_iso:
+                    today_nums.append(parsed_temp)
+                elif t_str[:10] == tomorrow_iso:
+                    tomorrow_nums.append(parsed_temp)
+
+            parts: list[str] = []
+            if len(today_nums) == 2 and today_nums[0] == today_nums[1]:
+                parts.append(
+                    f"本日予想最高気温: {today_nums[0]}℃ (朝の最低気温は発表時点ですでに観測済みのため省略)"
+                )
+            elif len(today_nums) >= 2:
+                parts.append(
+                    f"本日予想最低/最高気温: {min(today_nums)}℃ / {max(today_nums)}℃"
+                )
+            elif len(today_nums) == 1:
+                parts.append(f"本日予想気温: {today_nums[0]}℃")
+            if len(tomorrow_nums) >= 2:
+                parts.append(
+                    f"参考(明日)最低/最高: {min(tomorrow_nums)}℃ / {max(tomorrow_nums)}℃"
+                )
+            temp_summary = " / ".join(parts)
+
+    lines = [
+        "### Authoritative Live Weather Data (JMA Official Forecast — MUST use this exact data for [Weather])",
+        f"- 発表元: {publishing_office} (発表時刻: {report_datetime})",
+        f"- 対象日: {today_iso}",
+        f"- 対象地域: {resolved_region or code}"
+        + (f" (気温観測点: {resolved_city})" if resolved_city else ""),
+    ]
+    if weather_lines:
+        lines.append("- 天気概況: " + " / ".join(weather_lines))
+    if pop_parts:
+        lines.append("- 本日の降水確率: " + ", ".join(pop_parts))
+    if temp_summary:
+        lines.append("- 気温: " + temp_summary)
+    lines.append(f"- 公式リンク: {official_link}")
+    return "\n".join(lines)
+
+
+def inspect_source_url(url: str, session: requests.Session) -> dict[str, Any]:
+    """Checks URL liveness and extracts HTML <title> and og:image in a single bounded GET."""
+    if not is_safe_url(url) or "grounding-api-redirect" in url:
+        return {"alive": False, "status_code": None, "title": None, "og_image": None}
+
+    resp: Any = None
+    try:
+        resp = _safe_http_get(
+            session,
+            url,
+            timeout=6,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; FrancoisFeed/1.0)"},
+            stream=True,
+        )
+        if resp is None:
+            return {
+                "alive": False,
+                "status_code": None,
+                "title": None,
+                "og_image": None,
+            }
+
+        status = getattr(resp, "status_code", None)
+        if status in _DEAD_HTTP_STATUSES:
+            return {
+                "alive": False,
+                "status_code": status,
+                "title": None,
+                "og_image": None,
+            }
+        if not (isinstance(status, int) and 200 <= status < 400):
+            # Keep 401/403/429/5xx so bot-walled major news outlets aren't wrongly dropped
+            return {
+                "alive": True,
+                "status_code": status,
+                "title": None,
+                "og_image": None,
+            }
+
+        resp_headers = getattr(resp, "headers", None) or {}
+        content_type = (
+            resp_headers.get("Content-Type") or resp_headers.get("content-type") or ""
+        ).lower()
+        if content_type and not any(
+            token in content_type for token in ("html", "xml", "text/plain", "xhtml")
+        ):
+            return {
+                "alive": True,
+                "status_code": status,
+                "title": None,
+                "og_image": None,
+            }
+
+        raw_bytes = _read_response_bytes(resp, 128 * 1024)
+        text = _decode_html_bytes(raw_bytes, resp)
+        meta = _parse_html_metadata(text)
+
+        raw_title = meta.get("og_title") or meta.get("html_title") or ""
+        page_title: str | None = re.sub(r"\s+", " ", raw_title).strip() or None
+        if page_title and len(page_title) > 160:
+            page_title = page_title[:157] + "..."
+
+        og_image: str | None = None
+        for key in ("og_image", "twitter_image"):
+            candidate = meta.get(key)
+            if candidate and is_safe_url(candidate):
+                og_image = candidate
+                break
+
+        return {
+            "alive": True,
+            "status_code": status,
+            "title": page_title,
+            "og_image": og_image,
+        }
+    except Exception:
+        return {"alive": True, "status_code": None, "title": None, "og_image": None}
+    finally:
+        if resp is not None and hasattr(resp, "close"):
+            resp.close()
+
+
+def _parse_feed_datetime(raw: str) -> datetime | None:
+    """Parses RFC 822 or ISO 8601 timestamps commonly found in RSS 2.0 and Atom feeds."""
+    val = (raw or "").strip()
+    if not val:
+        return None
+    try:
+        dt = parsedate_to_datetime(val)
+        if dt.tzinfo is None:
+            tz_token = val.split()[-1].upper() if val.split() else ""
+            offset_hours = _TZ_ABBREV_OFFSETS.get(tz_token)
+            tz = (
+                timezone(timedelta(hours=offset_hours))
+                if offset_hours is not None
+                else timezone.utc
+            )
+            dt = dt.replace(tzinfo=tz)
+        return dt
+    except (TypeError, ValueError):
+        pass
+    try:
+        iso = val.replace("Z", "+00:00") if val.endswith("Z") else val
+        dt = datetime.fromisoformat(iso)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def fetch_extra_rss_feeds(
+    feed_urls: list[str],
+    max_age_hours: int = 72,
+    max_items_per_feed: int = 10,
+    reference_now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Fetches recent items from public RSS 2.0 or Atom feeds (e.g. Mastodon, KitPloit, Bluesky)."""
+    valid_urls = [u.strip() for u in feed_urls if u and is_safe_url(u.strip())]
+    if not valid_urls:
+        return []
+
+    now = reference_now if reference_now is not None else datetime.now().astimezone()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = now - timedelta(hours=max_age_hours)
+
+    def _fetch_one(feed_url: str) -> dict[str, Any] | None:
+        session = create_http_session(total_retries=1, respect_retry_after_header=False)
+        resp: Any = None
+        try:
+            resp = _safe_http_get(
+                session,
+                feed_url,
+                timeout=10,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; FrancoisFeed/1.0)"},
+                stream=True,
+            )
+            if resp is None:
+                return None
+            resp.raise_for_status()
+            raw_bytes = _read_response_bytes(resp, 2 * 1024 * 1024)
+            root = ET.fromstring(raw_bytes)
+
+            items: list[dict[str, str]] = []
+            feed_title = urlparse(feed_url).hostname or feed_url
+
+            # RSS 2.0 format
+            channel = root.find("channel")
+            if channel is not None:
+                ch_t = (channel.findtext("title") or "").strip()
+                if ch_t:
+                    feed_title = ch_t
+                for it in channel.findall("item"):
+                    title = (it.findtext("title") or "").strip()
+                    raw_link = (it.findtext("link") or "").strip()
+                    link = urljoin(feed_url, raw_link) if raw_link else ""
+                    desc = (it.findtext("description") or "").strip()
+                    pub_raw = (it.findtext("pubDate") or "").strip()
+                    pub_dt = _parse_feed_datetime(pub_raw)
+                    if pub_dt is not None and pub_dt < cutoff:
+                        continue
+                    if link and is_safe_url(link):
+                        clean_desc = re.sub(r"<[^>]+>", " ", html.unescape(desc))
+                        clean_desc = re.sub(r"\s+", " ", clean_desc).strip()[:280]
+                        items.append(
+                            {
+                                "title": title or clean_desc[:80] or feed_title,
+                                "link": link,
+                                "summary": clean_desc,
+                            }
+                        )
+                        if len(items) >= max_items_per_feed:
+                            break
+            else:
+                # Atom format
+                atom_ns = f"{{{_ATOM_NS}}}"
+                t_el = root.find(f"{atom_ns}title")
+                if t_el is not None and t_el.text and t_el.text.strip():
+                    feed_title = t_el.text.strip()
+                for entry in root.findall(f"{atom_ns}entry"):
+                    e_title = (entry.findtext(f"{atom_ns}title") or "").strip()
+                    raw_link = ""
+                    for link_el in entry.findall(f"{atom_ns}link"):
+                        href = (link_el.get("href") or "").strip()
+                        rel = (link_el.get("rel") or "alternate").strip()
+                        if href and rel == "alternate":
+                            raw_link = href
+                            break
+                        if href and not raw_link:
+                            raw_link = href
+                    link = urljoin(feed_url, raw_link) if raw_link else ""
+                    summary = (
+                        entry.findtext(f"{atom_ns}summary")
+                        or entry.findtext(f"{atom_ns}content")
+                        or ""
+                    ).strip()
+                    pub_raw = (
+                        entry.findtext(f"{atom_ns}published")
+                        or entry.findtext(f"{atom_ns}updated")
+                        or ""
+                    ).strip()
+                    pub_dt = _parse_feed_datetime(pub_raw)
+                    if pub_dt is not None and pub_dt < cutoff:
+                        continue
+                    if link and is_safe_url(link):
+                        clean_desc = re.sub(r"<[^>]+>", " ", html.unescape(summary))
+                        clean_desc = re.sub(r"\s+", " ", clean_desc).strip()[:280]
+                        items.append(
+                            {
+                                "title": e_title or clean_desc[:80] or feed_title,
+                                "link": link,
+                                "summary": clean_desc,
+                            }
+                        )
+                        if len(items) >= max_items_per_feed:
+                            break
+
+            if not items:
+                return None
+            return {"feed_url": feed_url, "feed_title": feed_title, "items": items}
+        except Exception as e:
+            logger.warning(f"Failed to fetch extra RSS feed '{feed_url}': {e}")
+            return None
+        finally:
+            if resp is not None and hasattr(resp, "close"):
+                resp.close()
+            if hasattr(session, "close"):
+                session.close()
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(5, len(valid_urls))) as executor:
+        futures = [executor.submit(_fetch_one, u) for u in valid_urls]
+        for fut in as_completed(futures):
+            try:
+                res = fut.result()
+            except Exception as e:
+                logger.warning(f"Unexpected error while fetching extra RSS feed: {e}")
+                continue
+            if res:
+                results.append(res)
+    return results
+
+
+def _is_allowed_self_generated_url(url: str, category: str) -> bool:
+    """Checks if a non-REF_ID link is an approved self-generated URL for Weather or English items."""
+    if not is_safe_url(url):
+        return False
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    if category == "english":
+        return host == "dictionary.cambridge.org" and "/dictionary/english/" in path
+    if category == "weather":
+        if (
+            _host_matches_domain(host, "google.com")
+            and path == "/search"
+            and "weather" in parsed.query.lower()
+        ):
+            return True
+        if host == "www.jma.go.jp" and path.startswith("/bosai/forecast"):
+            return True
+    return False
+
+
+def validate_rss_item_links(xml_content: str, valid_ref_ids: set[str]) -> str:
+    """Drops RSS items whose <link> is neither a valid REF_ID nor an allowed Weather/English URL."""
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError:
+        return xml_content
+
+    channel = root.find("channel")
+    if channel is None:
+        return xml_content
+
+    modified = False
+    for item in list(channel.findall("item")):
+        title = (item.findtext("title") or "").strip()
+        link_el = item.find("link")
+        link = (link_el.text or "").strip() if link_el is not None else ""
+        cat = extract_category(title)
+
+        if link in valid_ref_ids:
+            guid_el = item.find("guid")
+            if guid_el is not None and (guid_el.text or "").strip() != link:
+                guid_el.text = link
+                modified = True
+            continue
+
+        if cat in ("weather", "english") and _is_allowed_self_generated_url(link, cat):
+            continue
+
+        logger.warning(
+            f"Step 3 link validator removed item '{title[:60]}': unverified link '{link}'"
+        )
+        channel.remove(item)
+        modified = True
+
+    if not modified:
+        return xml_content
+
+    serialized = ET.tostring(root, encoding="unicode")
+    serialized = ensure_xml_namespaces(serialized)
+    if not serialized.startswith("<?xml"):
+        serialized = '<?xml version="1.0" encoding="UTF-8"?>\n' + serialized
+    return serialized
 
 
 def ensure_xml_namespaces(xml_content: str) -> str:
@@ -1680,15 +2487,19 @@ def merge_rss_items(
     return serialized
 
 
-def add_media_thumbnails(xml_content: str) -> str:
+def add_media_thumbnails(
+    xml_content: str,
+    prefetched_og_images: dict[str, str] | None = None,
+) -> str:
     """Adds <media:thumbnail> elements to RSS items by fetching og:image URLs.
 
-    Parses the RSS XML, fetches each item's link URL in parallel (up to 5
-    workers), extracts the og:image meta tag, and embeds a thumbnail element.
+    Parses the RSS XML, reuses any prefetched og:image URLs, fetches remaining
+    item link URLs in parallel (up to 5 workers), and embeds thumbnail elements.
     Items for which fetching fails are left unchanged (graceful degradation).
 
     Args:
         xml_content (str): A valid RSS 2.0 XML string.
+        prefetched_og_images (dict[str, str] | None): Optional URL-to-image cache.
 
     Returns:
         str: The RSS XML with <media:thumbnail> elements added where available.
@@ -1703,14 +2514,19 @@ def add_media_thumbnails(xml_content: str) -> str:
     if not items:
         return xml_content
 
-    # Gather (item_element, url) pairs
+    cache = prefetched_og_images or {}
     item_url_pairs: list[tuple[ET.Element, str]] = []
     for item in items:
         link_el = item.find("link")
         if link_el is not None and link_el.text:
-            item_url_pairs.append((item, link_el.text))
+            url = link_el.text
+            if url in cache and is_safe_url(cache[url]):
+                thumb = ET.SubElement(item, f"{{{_MEDIA_NS}}}thumbnail")
+                thumb.set("url", cache[url])
+            else:
+                item_url_pairs.append((item, url))
 
-    # Fetch OG images in parallel with thread-isolated HTTP sessions
+    # Fetch remaining OG images in parallel with thread-isolated HTTP sessions
     def _fetch(pair: tuple[ET.Element, str]) -> tuple[ET.Element, str | None]:
         element, url = pair
         thread_session = create_http_session(
@@ -1721,13 +2537,14 @@ def add_media_thumbnails(xml_content: str) -> str:
         finally:
             thread_session.close()
 
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        futures = {executor.submit(_fetch, pair): pair for pair in item_url_pairs}
-        for future in as_completed(futures):
-            element, og_url = future.result()
-            if og_url:
-                thumb = ET.SubElement(element, f"{{{_MEDIA_NS}}}thumbnail")
-                thumb.set("url", og_url)
+    if item_url_pairs:
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = {executor.submit(_fetch, pair): pair for pair in item_url_pairs}
+            for future in as_completed(futures):
+                element, og_url = future.result()
+                if og_url:
+                    thumb = ET.SubElement(element, f"{{{_MEDIA_NS}}}thumbnail")
+                    thumb.set("url", og_url)
 
     # Serialize and ensure the media namespace is declared on the root <rss> element
     serialized = ET.tostring(root, encoding="unicode")
@@ -1755,22 +2572,25 @@ def generate_rss_content(
     feed_self_url: str | None = None,
     dedup_history: dict[str, Any] | None = None,
     enable_dedup: bool = True,
+    verify_source_urls: bool = False,
+    weather_context: str | None = None,
+    extra_rss_feeds: list[str] | None = None,
 ) -> str:
     """Generates RSS content using a 4-step pipeline.
 
     Step 0 — Query Planning: An LLM reads the instruction and generates
-        focused search queries (one per content category). This decouples
-        the search strategy from the code — when the prompt changes, the
-        search queries adapt automatically.
-    Step 1 — Sequential Search: Queries are executed sequentially with a
-        brief delay to mitigate API rate limits, using Google Search grounding.
-        Results are merged into a single deduplicated URL map with global
-        REF_ID assignments.
+        focused search queries (one per content category), diversified away
+        from recently covered topics.
+    Step 1 — Sequential Search & Optional Extra RSS Ingestion: Queries are
+        executed sequentially with Google Search grounding, merged with any
+        configured public RSS/Atom feeds, resolved, verified for liveness and
+        real page titles, and deduplicated into topic-scoped REF_ID pools.
     Step 2 — Generation: The gen_model produces RSS 2.0 XML from the
-        combined context, using ID placeholders instead of real URLs.
-    Step 3 — Post-processing: IDs are restored to real URLs, citation
-        markers are cleaned up, optional OG thumbnails are added, and the
-        final XML is validated for well-formedness.
+        combined context and optional authoritative live weather data.
+    Step 3 — Post-processing: Unverified/hallucinated links are rejected,
+        IDs are restored to real URLs, citation markers are cleaned up,
+        duplicate/similar items are filtered, pubDates are normalized,
+        optional OG thumbnails are added, and the final XML is validated.
 
     Args:
         api_key (str): Gemini API key.
@@ -1780,6 +2600,16 @@ def generate_rss_content(
         gen_model (str): Model name for Step 2 generation.
         search_model (str): Model name for Steps 0 and 1.
         enable_thumbnails (bool): If True, fetch og:image and embed thumbnails.
+        feed_image_url (str | None): Optional public URL for <channel><image>.
+        feed_self_url (str | None): Optional canonical self URL for <atom:link>.
+        dedup_history (dict[str, Any] | None): Persistent deduplication history.
+        enable_dedup (bool): Whether to apply deduplication rules and filters.
+        verify_source_urls (bool): If True, verify resolved URLs for liveness and
+            extract real HTML <title> and og:image before Step 2.
+        weather_context (str | None): Optional authoritative live weather block
+            (e.g. from JMA official JSON API) injected directly into Step 2.
+        extra_rss_feeds (list[str] | None): Optional public RSS/Atom feed URLs
+            to ingest alongside Google Search results.
 
     Returns:
         str: Validated RSS 2.0 XML with real URLs restored.
@@ -1790,13 +2620,31 @@ def generate_rss_content(
         current_date = now.strftime("%Y-%m-%d")
         current_rfc822 = format_datetime(now)
 
+        dedup_sets = (
+            build_dedup_sets(previous_items, dedup_history)
+            if enable_dedup
+            else {
+                "blocked_urls": set(),
+                "blocked_cves": set(),
+                "blocked_english_words": set(),
+                "blocked_repos": set(),
+                "recent_items": [],
+            }
+        )
+        recent_topic_titles = [
+            it["title"] for it in dedup_sets.get("recent_items", []) if it.get("title")
+        ]
+
         # --------------------------------------------------------------
         # Step 0: Query Planning
         # --------------------------------------------------------------
         logger.info("Step 0: Planning search queries from instruction...")
-        queries = plan_search_queries(
-            client, instruction, search_model, current_date=current_date
-        )
+        plan_kwargs: dict[str, Any] = {"current_date": current_date}
+        if weather_context:
+            plan_kwargs["has_live_weather"] = True
+        if recent_topic_titles:
+            plan_kwargs["recent_topics"] = recent_topic_titles
+        queries = plan_search_queries(client, instruction, search_model, **plan_kwargs)
 
         # Fallback: if planning fails, use a single broad search
         if not queries:
@@ -1807,7 +2655,7 @@ def generate_rss_content(
             ]
 
         # --------------------------------------------------------------
-        # Step 1: Sequential Search
+        # Step 1: Sequential Search + Optional Extra Public RSS Feeds
         # --------------------------------------------------------------
         logger.info(f"Step 1: Running {len(queries)} search queries sequentially...")
 
@@ -1827,6 +2675,7 @@ def generate_rss_content(
                         "query": q,
                         "pairs": url_title_pairs,
                         "summary": summary,
+                        "is_rss_feed": False,
                     }
                 )
                 all_url_title_pairs.extend(url_title_pairs)
@@ -1836,6 +2685,35 @@ def generate_rss_content(
                 if "quota" in err_msg or "billing" in err_msg:
                     quota_exhausted = True
                 logger.warning(f"  Search failed for query '{q[:60]}': {e}")
+
+        if extra_rss_feeds:
+            logger.info(
+                f"Step 1b: Fetching {len(extra_rss_feeds)} extra public RSS/Atom feed(s)..."
+            )
+            fetched_feeds = fetch_extra_rss_feeds(extra_rss_feeds, reference_now=now)
+            for feed in fetched_feeds:
+                feed_pairs: list[tuple[str, str]] = []
+                summary_lines: list[str] = []
+                for idx, f_item in enumerate(feed["items"]):
+                    feed_pairs.append((f_item["link"], f_item["title"]))
+                    summary_text = f_item.get("summary", "")
+                    line = f"- {f_item['title']}"
+                    if summary_text:
+                        line += f": {summary_text}"
+                    line += f" [CHUNK_{idx}]"
+                    summary_lines.append(line)
+                query_data.append(
+                    {
+                        "query": f"External RSS Feed ({feed['feed_title']})",
+                        "pairs": feed_pairs,
+                        "summary": "\n".join(summary_lines),
+                        "is_rss_feed": True,
+                    }
+                )
+                all_url_title_pairs.extend(feed_pairs)
+                logger.info(
+                    f"  RSS feed '{feed['feed_title'][:50]}': {len(feed_pairs)} recent items"
+                )
 
         # Deduplicate URLs while preserving insertion order
         seen_urls: set[str] = set()
@@ -1885,25 +2763,95 @@ def generate_rss_content(
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-        dedup_sets = (
-            build_dedup_sets(previous_items, dedup_history)
-            if enable_dedup
-            else {
-                "blocked_urls": set(),
-                "blocked_cves": set(),
-                "blocked_english_words": set(),
-                "blocked_repos": set(),
-                "recent_items": [],
-            }
-        )
+        # Filter out unresolved grounding redirects and generic hub/topic pages (fail-closed)
+        clean_unique: list[tuple[str, str]] = []
+        clean_resolved: list[tuple[str, str]] = []
+        dropped_hub_or_redirect_urls: set[str] = set()
+        dropped_hub_or_redirect = 0
+        for orig_pair, resolved_pair in zip(unique_pairs, resolved_pairs):
+            res_url, _ = resolved_pair
+            if "grounding-api-redirect" in res_url or is_generic_hub_url(res_url):
+                dropped_hub_or_redirect += 1
+                dropped_hub_or_redirect_urls.add(orig_pair[0])
+                dropped_hub_or_redirect_urls.add(res_url)
+                continue
+            clean_unique.append(orig_pair)
+            clean_resolved.append(resolved_pair)
+        unique_pairs = clean_unique
+        resolved_pairs = clean_resolved
+        if dropped_hub_or_redirect:
+            logger.info(
+                f"Step 1 filtered {dropped_hub_or_redirect} unresolved redirect or generic hub URL(s)."
+            )
+
         kept_pairs, filtered_raw_urls = _filter_search_sources(
             unique_pairs, resolved_pairs, dedup_sets
         )
+        filtered_raw_urls.update(dropped_hub_or_redirect_urls)
 
-        # Assign global REF_IDs to deduplicated, non-duplicate sources
+        # Optional: verify source URL liveness, enrich bare-domain titles, and cache og:image
+        prefetched_og_images: dict[str, str] = {}
+        enriched_titles: dict[str, str] = {}
+        if verify_source_urls and kept_pairs:
+            logger.info(
+                f"Verifying liveness and page titles for {len(kept_pairs)} candidate URL(s)..."
+            )
+
+            def _inspect(url: str) -> dict[str, Any]:
+                thread_session = create_http_session(
+                    total_retries=0, respect_retry_after_header=False
+                )
+                try:
+                    return inspect_source_url(url, thread_session)
+                finally:
+                    thread_session.close()
+
+            inspection_results: dict[int, dict[str, Any]] = {}
+            insp_executor = ThreadPoolExecutor(max_workers=10)
+            try:
+                fut_map = {
+                    insp_executor.submit(_inspect, res_pair[0]): idx
+                    for idx, (_, res_pair) in enumerate(kept_pairs)
+                }
+                done_insp, _ = wait(fut_map.keys(), timeout=20)
+                for fut in done_insp:
+                    idx = fut_map[fut]
+                    try:
+                        inspection_results[idx] = fut.result()
+                    except Exception:
+                        pass
+            finally:
+                insp_executor.shutdown(wait=False, cancel_futures=True)
+
+            verified_kept: list[tuple[tuple[str, str], tuple[str, str]]] = []
+            dead_count = 0
+            for idx, (orig_pair, resolved_pair) in enumerate(kept_pairs):
+                res_url, res_title = resolved_pair
+                info = inspection_results.get(idx)
+                if info and not info.get("alive", True):
+                    dead_count += 1
+                    logger.info(
+                        f"Step 1 URL verifier excluded dead URL ({info.get('status_code')}): {res_url}"
+                    )
+                    filtered_raw_urls.add(orig_pair[0])
+                    filtered_raw_urls.add(res_url)
+                    continue
+                if info and info.get("og_image"):
+                    prefetched_og_images[res_url] = info["og_image"]
+                if info and info.get("title"):
+                    enriched_titles[res_url] = info["title"]
+                verified_kept.append((orig_pair, resolved_pair))
+
+            kept_pairs = verified_kept
+            if dead_count:
+                logger.info(
+                    f"Step 1 URL verifier removed {dead_count} dead/broken URL(s)."
+                )
+
+        # Assign global REF_IDs to deduplicated, verified sources
         url_map: dict[str, str] = {}
         raw_url_to_id: dict[str, str] = {}
-        master_sources_context: list[str] = []
+        id_to_display_info: dict[str, str] = {}
         for i, (orig_pair, resolved_pair) in enumerate(kept_pairs, start=1):
             source_id = f"REF_ID_{i}"
             resolved_url, resolved_title = resolved_pair
@@ -1911,9 +2859,30 @@ def generate_rss_content(
             url_map[source_id] = resolved_url
             raw_url_to_id[orig_url] = source_id
             raw_url_to_id[resolved_url] = source_id
-            master_sources_context.append(f"ID: {source_id}\nTitle: {resolved_title}")
 
-        # Build topic-grouped context with mapped REF_IDs
+            parsed_res = urlparse(resolved_url)
+            domain = (parsed_res.hostname or "").lower()
+            path_slug = parsed_res.path.rstrip("/")
+            if len(path_slug) > 80:
+                path_slug = path_slug[:77] + "..."
+            real_page_title = enriched_titles.get(resolved_url)
+            display_title = resolved_title
+            if real_page_title and real_page_title.lower() != resolved_title.lower():
+                if (
+                    resolved_title.lower() in (domain, "no title", "")
+                    or "." in resolved_title
+                ):
+                    display_title = f"{resolved_title} — {real_page_title}"
+                else:
+                    display_title = f"{resolved_title} ({real_page_title})"
+            meta_suffix = f" | Domain: {domain}" if domain else ""
+            if path_slug and path_slug != "/":
+                meta_suffix += f" | Path: {path_slug}"
+            id_to_display_info[source_id] = (
+                f"ID: {source_id} | Title: {display_title}{meta_suffix}"
+            )
+
+        # Build topic-grouped context with mapped REF_IDs (strictly scoped per topic)
         category_sections: list[str] = []
         for q_item in query_data:
             q_str = q_item["query"]
@@ -1939,7 +2908,9 @@ def generate_rss_content(
                 ref_id = raw_url_to_id.get(p_url)
                 if ref_id and ref_id not in seen_q_ids:
                     seen_q_ids.add(ref_id)
-                    q_sources_lines.append(f"  - ID: {ref_id} | Title: {p_title}")
+                    q_sources_lines.append(
+                        f"  - {id_to_display_info.get(ref_id, f'ID: {ref_id} | Title: {p_title}')}"
+                    )
 
             sources_text = "\n".join(q_sources_lines) if q_sources_lines else "  (None)"
 
@@ -1951,10 +2922,9 @@ def generate_rss_content(
             category_sections.append(section)
 
         combined_context = "\n\n---\n\n".join(category_sections)
-        master_context_str = "\n---\n".join(master_sources_context)
         logger.info(
-            f"Step 1 complete: {len(url_map)} unique sources across all queries "
-            f"({len(unique_pairs) - len(kept_pairs)} excluded by dedup)."
+            f"Step 1 complete: {len(url_map)} unique verified sources across all queries "
+            f"({len(unique_pairs) - len(kept_pairs)} excluded by dedup/verification)."
         )
 
         # --------------------------------------------------------------
@@ -1963,28 +2933,29 @@ def generate_rss_content(
         logger.info(f"Step 2: Generating RSS with {gen_model}...")
 
         dedup_instr = _build_dedup_instruction(dedup_sets) if enable_dedup else ""
+        weather_block = f"{weather_context}\n\n" if weather_context else ""
 
         generation_prompt = (
             f"Current Date and Time: {now.strftime('%Y-%m-%d %H:%M:%S %z')} "
             f"(RFC 822: {current_rfc822})\n\n"
             f"User Requirement: {instruction}\n\n"
+            f"{weather_block}"
             f"Search Context by Topic:\n{combined_context}\n\n"
-            f"All Available Sources (ID-masked Reference):\n{master_context_str}\n\n"
             f"{dedup_instr}\n"
             "Task: Generate a valid RSS 2.0 XML feed based on the requirements and search context above.\n"
             f'Declare xmlns:content="{_CONTENT_NS}" and xmlns:dc="{_DC_NS}" on the root <rss version="2.0"> element.\n'
             "Rules:\n"
-            '1. For any item based on the Search Context, you MUST use the exact ID (e.g., REF_ID_1) in BOTH the <link> and <guid isPermaLink="true"> tags. Do NOT use real URLs for these items.\n'
-            "2. Precise Source Matching: Each news story in the Search Context is annotated with its corresponding Source ID (e.g., [REF_ID_X]) and grouped under its specific Search Topic. You MUST match each news item with its EXACT corresponding Source ID from that topic. NEVER cross-assign Source IDs between different topics or unrelated articles.\n"
-            "3. For items generated from your own knowledge (such as daily English vocabulary, quotes, or general knowledge items not found in the Search Context), you MUST use real, appropriate public URLs (e.g., a standard dictionary URL for vocabulary items like https://dictionary.cambridge.org/dictionary/english/<word>, or a search URL like https://www.google.com/search?q=weather+in+<city> (replacing <city> with the lowercase English name of the target city, e.g., 'tokyo') for weather). NEVER reuse or map these to any of the REF_ID_X placeholders.\n"
+            '1. For any item based on the Search Context, you MUST use the exact ID (e.g., REF_ID_1) in BOTH the <link> and <guid isPermaLink="true"> tags. Do NOT invent or write raw URLs for these items — any non-Weather/non-English item without a valid REF_ID_X will be automatically dropped.\n'
+            "2. Strict Source-to-Story Fidelity: Every Source ID shows its Title, Domain, and URL Path under its specific Search Topic. You MUST verify that the Source ID's Title/Domain/Path genuinely matches the article you are writing about. NEVER cross-assign a Source ID from another topic or an unrelated article just to meet an item count quota.\n"
+            "3. Only [Weather] and [English] items may use real public URLs directly (https://dictionary.cambridge.org/dictionary/english/<word> for [English]; the JMA official forecast URL or https://www.google.com/search?q=weather+in+<city> for [Weather]). If Authoritative Live Weather Data is provided above, you MUST base the [Weather] item exclusively on that data. NEVER map [Weather] or [English] to any REF_ID_X.\n"
             "4. Add a category prefix in brackets to each <title> (e.g., '[Weather]', '[AI]', '[News]', '[Book]', '[Quote]'), AND include a matching <category> element (e.g., <category>AI</category>) in each <item>.\n"
             "5. Include a <dc:creator> element in each <item> indicating the source publication name (or 'Francois Feed AI' for self-generated knowledge items).\n"
             "6. For <channel><pubDate> and every <item><pubDate>, ALWAYS anchor on the Current Date and Time above (NEVER copy any example date shown in the User Requirement). "
             "Use the specific publication time if mentioned in the context (only if recent and not in the future); otherwise assign a realistic, varied RFC 822 time within the 24 hours BEFORE Current Date and Time so that items are not all identical.\n"
             "7. If no relevant sources or NEW updates are available for a specific topic, SKIP it entirely. "
-            "NEVER generate entries like 'no news found' or 'No new announcements or updates were confirmed'.\n"
-            "8. If a total number of items is requested (e.g., '30 items'), you MUST fulfill this by adding more items from the categories that DO have valid sources. "
-            "Prioritize depth in active news topics over including empty/update-only entries for quiet topics.\n"
+            "NEVER generate entries like 'no news found' or 'No new announcements or updates were confirmed', and NEVER fabricate stories to pad the item count.\n"
+            "8. If a total number of items is requested, fulfill it ONLY using categories that DO have valid, verified sources. "
+            "Fewer accurate items with verified links are strictly better than padded items with mismatched links.\n"
             "9. Deduplication (Internal): If multiple search results describe the same news story within this current run, merge them or choose the best one.\n"
             "10. Keep <title> and <description> as plain text without HTML tags; escape '<' and '>' as '&lt;' and '&gt;'. Do NOT output citation brackets like [REF_ID_X] or [cite: ...] in <title>, <description>, or <content:encoded>.\n"
             "11. Include <content:encoded><![CDATA[...]]></content:encoded> in each <item> with clean structured HTML (<p>, <ul>, <li>, <strong>) providing a rich, readable digest for offline RSS readers like Feeder.\n"
@@ -1998,7 +2969,8 @@ def generate_rss_content(
             config={
                 "system_instruction": (
                     "You are an RSS feed generation engine. "
-                    "You strictly use the provided Source IDs in <link> tags for search-based items, and real public URLs for self-generated knowledge items (like vocabulary). "
+                    "You strictly use the provided Source IDs in <link> tags for search-based items, and approved public URLs only for [Weather] and [English] items. "
+                    "Never pair an article with an unrelated Source ID. "
                     "Return ONLY standard RSS 2.0 XML data. Markdown is strictly prohibited."
                 )
             },
@@ -2028,16 +3000,29 @@ def generate_rss_content(
         content = re.sub(r" ?\[cite:.*?\]", "", content)
         content = re.sub(r" ?\[REF_ID_\d+\]", "", content)
 
-        # Restore real URLs with XML entity escaping (sort by length descending to avoid partial matches)
-        for source_id in sorted(url_map.keys(), key=len, reverse=True):
-            raw_url = url_map[source_id]
-            escaped_url = xml.sax.saxutils.escape(raw_url, entities={'"': "&quot;"})
-            content = content.replace(source_id, escaped_url)
-
-        # Sanitize any stray unescaped ampersands outside CDATA to prevent ParseError
+        # Sanitize stray ampersands and ensure namespaces before XML-based validators
         content = _sanitize_xml_ampersands(content)
+        content = ensure_xml_namespaces(content)
 
-        # Ensure any used namespace prefixes (content:, dc:, atom:, media:) are declared
+        # Strict link validation: drop items with hallucinated/unverified URLs before ID substitution
+        content = validate_rss_item_links(content, set(url_map.keys()))
+
+        # Restore real URLs in a single pass with XML entity escaping to prevent chained substitution
+        if url_map:
+            escaped_url_map = {
+                sid: xml.sax.saxutils.escape(raw_url, entities={'"': "&quot;"})
+                for sid, raw_url in url_map.items()
+            }
+            ref_pattern = re.compile(
+                "|".join(
+                    re.escape(sid)
+                    for sid in sorted(escaped_url_map.keys(), key=len, reverse=True)
+                )
+            )
+            content = ref_pattern.sub(lambda m: escaped_url_map[m.group(0)], content)
+
+        # Re-sanitize stray ampersands in case restored URLs or edits introduced any
+        content = _sanitize_xml_ampersands(content)
         content = ensure_xml_namespaces(content)
 
         # Safety-net deduplication filter on generated items before thumbnail fetching
@@ -2050,7 +3035,9 @@ def generate_rss_content(
         # Optional: add <media:thumbnail> from og:image / twitter:image (CON-4)
         if enable_thumbnails:
             logger.info("Step 3: Fetching OG images for media:thumbnail elements...")
-            content = add_media_thumbnails(content)
+            content = add_media_thumbnails(
+                content, prefetched_og_images=prefetched_og_images
+            )
 
         # Optional: inject channel-level <image> and <atom:link rel="self">
         if feed_image_url or feed_self_url:
@@ -2145,6 +3132,16 @@ def main() -> None:
     enable_thumbnails = (
         os.environ.get("ENABLE_MEDIA_THUMBNAILS", "false").lower() == "true"
     )
+    verify_source_urls = (
+        os.environ.get("ENABLE_URL_VERIFICATION") or "true"
+    ).strip().lower() == "true"
+    weather_jma_area_code = (os.environ.get("WEATHER_JMA_AREA_CODE") or "").strip()
+    weather_jma_region = (os.environ.get("WEATHER_JMA_REGION") or "").strip() or None
+    weather_jma_city = (os.environ.get("WEATHER_JMA_CITY") or "").strip() or None
+    raw_extra_feeds = (os.environ.get("EXTRA_RSS_FEEDS") or "").strip()
+    extra_rss_feeds = [
+        u.strip() for u in re.split(r"[\n,]+", raw_extra_feeds) if u.strip()
+    ]
     merge_enabled = (
         args.merge or os.environ.get("ENABLE_FEED_MERGE", "false").lower() == "true"
     )
@@ -2167,6 +3164,17 @@ def main() -> None:
     if not instruction:
         logger.warning("RSS_CONFIG_PROMPT is not set. Using default instruction.")
         instruction = "Generate a generic RSS feed update."
+
+    weather_context: str | None = None
+    if weather_jma_area_code:
+        logger.info(
+            f"Fetching official JMA weather forecast for area {weather_jma_area_code}..."
+        )
+        weather_context = fetch_jma_weather_forecast(
+            weather_jma_area_code,
+            region_name=weather_jma_region,
+            city_name=weather_jma_city,
+        )
 
     prev_content: str | None = None
     previous_items: list[dict[str, str]] = []
@@ -2207,6 +3215,9 @@ def main() -> None:
             feed_self_url=feed_self_url,
             dedup_history=dedup_history,
             enable_dedup=not args.no_dedup,
+            verify_source_urls=verify_source_urls,
+            weather_context=weather_context,
+            extra_rss_feeds=extra_rss_feeds or None,
         )
     except RSSGenerationError as e:
         logger.error(f"RSS generation failed: {e}")

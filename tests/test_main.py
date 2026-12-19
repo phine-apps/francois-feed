@@ -27,6 +27,7 @@ from urllib3.util.retry import Retry
 
 from main import (
     RSSGenerationError,
+    _compute_title_similarity,
     _sanitize_xml_ampersands,
     _search_one_query,
     annotate_text_with_supports,
@@ -39,11 +40,15 @@ from main import (
     extract_github_repo,
     extract_og_image,
     extract_previous_items,
+    fetch_extra_rss_feeds,
+    fetch_jma_weather_forecast,
     filter_duplicate_rss_items,
     generate_rss_content,
     get_previous_feed_state,
     get_previous_rss_content,
     inject_channel_metadata,
+    inspect_source_url,
+    is_generic_hub_url,
     is_mutable_feed_like_url,
     is_safe_url,
     main,
@@ -56,6 +61,7 @@ from main import (
     sanitize_rss_pubdates,
     update_gist,
     update_history_from_rss,
+    validate_rss_item_links,
 )
 
 # ---------------------------------------------------------------------------
@@ -1366,12 +1372,12 @@ class TestNormalizationAndExtractors:
     def test_normalize_url_preserves_youtube_watch_and_weather_query(self):
         yt = "https://www.youtube.com/watch?v=abc123&utm_medium=share"
         assert normalize_url(yt) == "https://www.youtube.com/watch?v=abc123"
-        weather = "https://www.google.com/search?q=weather+in+kobe"
+        weather = "https://www.google.com/search?q=weather+in+tokyo"
         assert normalize_url(weather) == weather
 
     def test_is_mutable_feed_like_url(self):
         assert is_mutable_feed_like_url(
-            "https://www.google.com/search?q=weather+in+kobe"
+            "https://www.google.com/search?q=weather+in+tokyo"
         )
         assert is_mutable_feed_like_url(
             "https://github.com/google-gemini/gemini-cli/releases"
@@ -1458,8 +1464,8 @@ class TestHistoryManagement:
 <?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Feed</title>
   <item>
-    <title>[Weather] 神戸の天気</title>
-    <link>https://www.google.com/search?q=weather+in+kobe</link>
+    <title>[Weather] 東京の天気</title>
+    <link>https://www.google.com/search?q=weather+in+tokyo</link>
     <description>Sunny</description>
   </item>
   <item>
@@ -1481,7 +1487,7 @@ class TestHistoryManagement:
 """
         updated = update_history_from_rss(None, rss, current_date_str="2026-11-30")
         titles = [it["title"] for it in updated["items"]]
-        assert "[Weather] 神戸の天気" not in titles
+        assert "[Weather] 東京の天気" not in titles
         assert len(titles) == 3
         assert updated["cves"] == {"CVE-2026-119618": "2026-11-30"}
         assert updated["english_words"] == {"consolidate": "2026-11-30"}
@@ -1513,8 +1519,8 @@ class TestDedupFiltering:
 <?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Feed</title>
   <item>
-    <title>[Weather] 神戸の天気</title>
-    <link>https://www.google.com/search?q=weather+in+kobe</link>
+    <title>[Weather] 東京の天気</title>
+    <link>https://www.google.com/search?q=weather+in+tokyo</link>
     <description>Weather</description>
   </item>
   <item>
@@ -1548,7 +1554,7 @@ class TestDedupFiltering:
         root = ET.fromstring(filtered)
         titles = [it.findtext("title") for it in root.findall(".//item")]
         assert titles == [
-            "[Weather] 神戸の天気",
+            "[Weather] 東京の天気",
             "[AI] Antigravity CLI v1.5.21",
             "[English] corroborate: 裏付ける",
         ]
@@ -1861,3 +1867,311 @@ class TestPubDateSanitizationAndPromptInjection:
         dates_by_title = {it["title"]: it["date"] for it in seeded["items"]}
         assert dates_by_title["[AI] Yesterday item"] == "2026-11-30"
         assert dates_by_title["[AI] Corrupted stale date item"] == "2026-12-01"
+
+
+# ---------------------------------------------------------------------------
+# JMA Weather, URL Verification, Link Integrity, Title Similarity & Extra RSS
+# ---------------------------------------------------------------------------
+
+
+def _mk_url(host: str, path: str = "/", query: str = "") -> str:
+    from urllib.parse import urlunparse
+
+    return urlunparse(("https", host, path, "", query, ""))
+
+
+class TestJmaWeatherForecast:
+    def test_parses_official_jma_json_correctly(self, monkeypatch):
+        sample_jma = [
+            {
+                "publishingOffice": "気象庁",
+                "reportDatetime": "2026-12-19T05:00:00+09:00",
+                "timeSeries": [
+                    {
+                        "timeDefines": [
+                            "2026-12-19T05:00:00+09:00",
+                            "2026-12-20T00:00:00+09:00",
+                        ],
+                        "areas": [
+                            {
+                                "area": {"name": "東京地方", "code": "130010"},
+                                "weathers": ["晴れ　時々　くもり", "くもり　時々　雨"],
+                                "winds": ["北の風", "北の風　やや強く"],
+                            }
+                        ],
+                    },
+                    {
+                        "timeDefines": [
+                            "2026-12-19T06:00:00+09:00",
+                            "2026-12-19T12:00:00+09:00",
+                            "2026-12-19T18:00:00+09:00",
+                        ],
+                        "areas": [
+                            {
+                                "area": {"name": "東京地方", "code": "130010"},
+                                "pops": ["10", "20", "0"],
+                            }
+                        ],
+                    },
+                    {
+                        "timeDefines": [
+                            "2026-12-19T09:00:00+09:00",
+                            "2026-12-19T00:00:00+09:00",
+                            "2026-12-20T00:00:00+09:00",
+                            "2026-12-20T09:00:00+09:00",
+                        ],
+                        "areas": [
+                            {
+                                "area": {"name": "東京", "code": "44132"},
+                                "temps": ["14", "14", "6", "13"],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ]
+
+        class MockResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return sample_jma
+
+        class MockSession:
+            def get(self, url, timeout=10):
+                return MockResp()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr("main.create_http_session", lambda **kw: MockSession())
+        jst = timezone(timedelta(hours=9))
+        ref_now = datetime(2026, 12, 19, 6, 30, 0, tzinfo=jst)
+
+        block = fetch_jma_weather_forecast(
+            "130000", region_name="東京地方", city_name="東京", reference_now=ref_now
+        )
+        assert block is not None
+        assert "気象庁" in block
+        assert "晴れ 時々 くもり" in block
+        assert "06:00〜 10%" in block
+        assert "本日予想最高気温: 14℃" in block
+        assert "参考(明日)最低/最高: 6℃ / 13℃" in block
+
+    def test_rejects_invalid_area_code(self):
+        assert fetch_jma_weather_forecast("invalid") is None
+        assert fetch_jma_weather_forecast("12345") is None
+
+
+class TestUrlVerificationAndLinkIntegrity:
+    def test_is_generic_hub_url_flags_listing_pages(self):
+        assert is_generic_hub_url(_mk_url("github.com", "/trending")) is True
+        assert is_generic_hub_url(_mk_url("github.com", "/topics/ai-agents")) is True
+        assert is_generic_hub_url(_mk_url("github.com", "/nilbuild/diffity")) is False
+        assert (
+            is_generic_hub_url(
+                _mk_url("github.com", "/google-gemini/gemini-cli/releases")
+            )
+            is False
+        )
+
+    def test_inspect_source_url_drops_404_keeps_403_and_extracts_title(self):
+        article_url = _mk_url("example.com", "/article")
+        icon_url = _mk_url("example.com", "/icon.png")
+
+        class MockResp:
+            def __init__(self, status_code: int, body: bytes = b""):
+                self.status_code = status_code
+                self.encoding = "utf-8"
+                self.url = article_url
+                self.history: list[Any] = []
+                self._body = body
+
+            def iter_content(self, chunk_size=16384):
+                yield self._body
+
+            def close(self):
+                pass
+
+        class MockSession:
+            def __init__(self, resp: MockResp):
+                self._resp = resp
+
+            def get(self, *args, **kwargs):
+                return self._resp
+
+        res_404 = inspect_source_url(
+            _mk_url("example.com", "/1"),
+            MockSession(MockResp(404)),  # type: ignore[arg-type]
+        )
+        assert res_404["alive"] is False
+
+        res_403 = inspect_source_url(
+            _mk_url("example.com", "/2"),
+            MockSession(MockResp(403)),  # type: ignore[arg-type]
+        )
+        assert res_403["alive"] is True
+
+        html_bytes = (
+            f"<html><head><title>Real Article Title</title>"
+            f'<meta property="og:image" content="{icon_url}">'
+            f"</head></html>"
+        ).encode("utf-8")
+        res_200 = inspect_source_url(
+            article_url,
+            MockSession(MockResp(200, html_bytes)),  # type: ignore[arg-type]
+        )
+        assert res_200["alive"] is True
+        assert res_200["title"] == "Real Article Title"
+        assert res_200["og_image"] == icon_url
+
+    def test_validate_rss_item_links_drops_hallucinated_and_unknown_refs(self):
+        weather_url = _mk_url("www.google.com", "/search", "q=weather+in+tokyo")
+        dict_url = _mk_url(
+            "dictionary.cambridge.org", "/dictionary/english/consolidate"
+        )
+        fake_url = _mk_url("example.com", "/invented")
+        xml_in = f"""\
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Feed</title>
+  <item>
+    <title>[Weather] 東京の天気</title>
+    <link>{weather_url}</link>
+  </item>
+  <item>
+    <title>[English] consolidate: 統合する</title>
+    <link>{dict_url}</link>
+  </item>
+  <item>
+    <title>[AI] Verified Tool</title>
+    <link>REF_ID_1</link>
+    <guid isPermaLink="true">REF_ID_1</guid>
+  </item>
+  <item>
+    <title>[News] Hallucinated URL Story</title>
+    <link>{fake_url}</link>
+  </item>
+  <item>
+    <title>[Tech] Unknown REF ID</title>
+    <link>REF_ID_999</link>
+  </item>
+</channel></rss>
+"""
+        validated = validate_rss_item_links(xml_in, {"REF_ID_1"})
+        root = ET.fromstring(validated)
+        titles = [it.findtext("title") for it in root.findall(".//item")]
+        assert titles == [
+            "[Weather] 東京の天気",
+            "[English] consolidate: 統合する",
+            "[AI] Verified Tool",
+        ]
+
+
+class TestEnhancedDedupAndExtraRss:
+    def test_title_similarity_catches_cross_outlet_japanese_duplicate(self):
+        t1 = "[News] 政府、新たな「安保3文書」を閣議決定: 5年で防衛費66.3兆円"
+        t2 = "[News] 政府、防衛費5年で66兆円超の「安保3文書」改定を決定"
+        t3 = "[News] 日本銀行、政策金利を1.5%へ引き上げ"
+        assert _compute_title_similarity(t1, t2) >= 0.45
+        assert _compute_title_similarity(t1, t3) < 0.2
+
+    def test_filter_duplicate_rss_items_blocks_similar_titles_and_repos(self):
+        url1 = _mk_url("example.com", "/1")
+        url2 = _mk_url("example.com", "/2")
+        url3 = _mk_url("example.com", "/3")
+        repo_url = _mk_url("github.com", "/nilbuild/diffity/releases")
+        history = {
+            "version": 1,
+            "items": [
+                {
+                    "date": "2026-12-18",
+                    "title": "[News] 政府、新たな「安保3文書」を閣議決定: 5年で防衛費66.3兆円",
+                    "url": url1,
+                    "normalized_url": url1,
+                    "category": "news",
+                }
+            ],
+            "cves": {},
+            "english_words": {},
+            "repos": {"nilbuild/diffity": "2026-12-18"},
+        }
+        dedup_sets = build_dedup_sets([], history)
+        xml_in = f"""\
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Feed</title>
+  <item>
+    <title>[News] 政府、防衛費5年で66兆円超の「安保3文書」改定を決定</title>
+    <link>{url2}</link>
+    <description>Duplicate story from another outlet</description>
+  </item>
+  <item>
+    <title>[AI] diffity tool revisit</title>
+    <link>{repo_url}</link>
+    <description>Same repo without version release</description>
+  </item>
+  <item>
+    <title>[News] 日本銀行、政策金利を1.5%へ引き上げ</title>
+    <link>{url3}</link>
+    <description>Fresh story</description>
+  </item>
+</channel></rss>
+"""
+        filtered = filter_duplicate_rss_items(xml_in, dedup_sets)
+        root = ET.fromstring(filtered)
+        titles = [it.findtext("title") for it in root.findall(".//item")]
+        assert titles == ["[News] 日本銀行、政策金利を1.5%へ引き上げ"]
+
+    def test_fetch_extra_rss_feeds_parses_rss_and_filters_stale_items(
+        self, monkeypatch
+    ):
+        feed_url = _mk_url("example.com", "/feed.xml")
+        new_url = _mk_url("example.com", "/new")
+        old_url = _mk_url("example.com", "/old")
+        rss_bytes = f"""\
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Security Tools Feed</title>
+  <item>
+    <title>New AI Red Team Tool</title>
+    <link>{new_url}</link>
+    <description>&lt;p&gt;Offensive AI testing framework&lt;/p&gt;</description>
+    <pubDate>Sat, 19 Dec 2026 05:00:00 +0900</pubDate>
+  </item>
+  <item>
+    <title>Old Tool From Last Month</title>
+    <link>{old_url}</link>
+    <description>Stale item</description>
+    <pubDate>Mon, 01 Nov 2026 05:00:00 +0900</pubDate>
+  </item>
+</channel></rss>
+""".encode("utf-8")
+
+        class MockResp:
+            content = rss_bytes
+            url = feed_url
+            history: list[Any] = []
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                pass
+
+        class MockSession:
+            def get(self, *args, **kwargs):
+                return MockResp()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr("main.create_http_session", lambda **kw: MockSession())
+        jst = timezone(timedelta(hours=9))
+        ref_now = datetime(2026, 12, 19, 7, 0, 0, tzinfo=jst)
+
+        feeds = fetch_extra_rss_feeds([feed_url], reference_now=ref_now)
+        assert len(feeds) == 1
+        assert feeds[0]["feed_title"] == "Security Tools Feed"
+        assert len(feeds[0]["items"]) == 1
+        assert feeds[0]["items"][0]["title"] == "New AI Red Team Tool"
+        assert feeds[0]["items"][0]["summary"] == "Offensive AI testing framework"
