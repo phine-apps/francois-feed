@@ -65,6 +65,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           RSS_CONFIG_PROMPT: ${{ secrets.RSS_CONFIG_PROMPT }}
           ENABLE_MEDIA_THUMBNAILS: ${{ vars.ENABLE_MEDIA_THUMBNAILS || secrets.ENABLE_MEDIA_THUMBNAILS || 'false' }}
+          ENABLE_URL_VERIFICATION: ${{ vars.ENABLE_URL_VERIFICATION || secrets.ENABLE_URL_VERIFICATION || 'true' }}
+          WEATHER_JMA_AREA_CODE: ${{ vars.WEATHER_JMA_AREA_CODE || secrets.WEATHER_JMA_AREA_CODE || '' }}
+          WEATHER_JMA_REGION: ${{ vars.WEATHER_JMA_REGION || secrets.WEATHER_JMA_REGION || '' }}
+          WEATHER_JMA_CITY: ${{ vars.WEATHER_JMA_CITY || secrets.WEATHER_JMA_CITY || '' }}
+          EXTRA_RSS_FEEDS: ${{ vars.EXTRA_RSS_FEEDS || secrets.EXTRA_RSS_FEEDS || '' }}
           GEMINI_SEARCH_MODEL: ${{ vars.GEMINI_SEARCH_MODEL || secrets.GEMINI_SEARCH_MODEL || '' }}
           GEMINI_GEN_MODEL: ${{ vars.GEMINI_GEN_MODEL || secrets.GEMINI_GEN_MODEL || '' }}
         run: uv run main.py -g ${{ secrets.GIST_ID }}

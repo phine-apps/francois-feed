@@ -1,5 +1,6 @@
 # Environment variables file containing real secrets — never commit this
 .env
+.env.*
 
 # .env.example is a safe template and should be tracked by git
 !.env.example

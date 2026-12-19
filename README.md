@@ -54,6 +54,11 @@ Set the following environment variables in your `.env`:
 - `GEMINI_MODEL`: Legacy single-model override fallback for both search and generation.
 - `TZ`: Timezone used for date calculations and logging (defaults to OS system timezone, e.g., `Asia/Tokyo`).
 - `ENABLE_MEDIA_THUMBNAILS`: Set to `true` to fetch `og:image` (with `twitter:image` fallback) from source URLs and embed `<media:thumbnail>` tags (defaults to `false`).
+- `ENABLE_URL_VERIFICATION`: Set to `true` to verify source URL liveness (dropping 404/410 dead links) and extract real HTML `<title>` metadata before generation (defaults to `true`).
+- `WEATHER_JMA_AREA_CODE`: Optional 6-digit Japan Meteorological Agency (JMA) prefecture/office area code (e.g., `130000` for Tokyo) to inject authoritative live weather data directly into generation.
+- `WEATHER_JMA_REGION`: Optional JMA sub-region name filter (e.g., `東京地方`).
+- `WEATHER_JMA_CITY`: Optional JMA temperature station name filter (e.g., `東京`).
+- `EXTRA_RSS_FEEDS`: Optional comma- or newline-separated list of public RSS 2.0 / Atom feed URLs (e.g., KitPloit, Mastodon `infosec.exchange` hashtag RSS, Bluesky RSS) ingested directly alongside Google Search results.
 - `ENABLE_FEED_MERGE`: Set to `true` to merge newly generated items with previous feed items (defaults to `false`).
 - `MAX_FEED_ITEMS`: Maximum number of items to retain when feed merging is enabled (defaults to `50`).
 - `FEED_IMAGE_URL`: Optional public image URL for `<channel><image>`.
