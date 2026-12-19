@@ -1665,23 +1665,24 @@ def _safe_http_get(
 
 def _read_response_bytes(resp: Any, max_bytes: int) -> bytes:
     """Reads up to max_bytes from a streamed or mocked HTTP response."""
-    iter_content = getattr(resp, "iter_content", None)
+    iter_content: Any = getattr(resp, "iter_content", None)
     if callable(iter_content):
         chunks: list[bytes] = []
         total = 0
-        for chunk in iter_content(chunk_size=16384):
-            if not chunk:
+        chunk_iter: Any = iter_content(chunk_size=16384)
+        for chunk in chunk_iter:
+            if not chunk or not isinstance(chunk, (bytes, bytearray)):
                 continue
             remaining = max_bytes - total
             if remaining <= 0:
                 break
-            chunks.append(chunk[:remaining])
+            chunks.append(bytes(chunk[:remaining]))
             total += min(len(chunk), remaining)
             if total >= max_bytes:
                 break
         return b"".join(chunks)
     raw = getattr(resp, "content", b"")
-    return raw[:max_bytes] if isinstance(raw, (bytes, bytearray)) else b""
+    return bytes(raw[:max_bytes]) if isinstance(raw, (bytes, bytearray)) else b""
 
 
 def extract_og_image(url: str, session: requests.Session) -> str | None:
